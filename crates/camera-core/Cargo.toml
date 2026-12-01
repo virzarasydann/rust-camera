@@ -1,0 +1,11 @@
+[package]
+name = "camera-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust core for Canon EOS 3000D camera control over USB PTP"
+
+[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+rusb = "0.9"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+rusb = { version = "0.9", features = ["vendored"] }

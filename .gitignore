@@ -1,0 +1,4 @@
+target/
+*.jpg
+captures/
+test-photos/

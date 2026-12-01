@@ -1,0 +1,14 @@
+[package]
+name = "camera-cli"
+version = "0.1.0"
+edition = "2021"
+description = "CLI for Canon EOS 3000D camera control (photobooth-cam)"
+
+[[bin]]
+name = "photobooth-cam"
+path = "src/main.rs"
+
+[dependencies]
+camera-core = { path = "../camera-core" }
+camera-server = { path = "../camera-server" }
+clap = { version = "4", features = ["derive"] }

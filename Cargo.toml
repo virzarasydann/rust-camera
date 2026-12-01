@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/camera-core", "crates/camera-cli", "crates/camera-server", "crates/camera-desktop"]
+resolver = "2"
