@@ -164,17 +164,17 @@ pub fn viewfinder_message(
         },
         OperatorState::Claimed => {
             let base = clean_err.unwrap_or_else(|| {
-                "Another program or kernel driver holds the camera.".to_string()
+                "Another program or driver holds the camera.".to_string()
             });
-            let detail = if base.contains("Zadig") && base.contains("WinUSB") {
+            let detail = if base.contains("EOS Utility") || base.contains("Zadig") {
                 base
             } else {
                 format!(
-                    "{base} Close Canon EOS Utility or other camera apps. On Windows, install the WinUSB driver with Zadig and retry."
+                    "{base} Close Canon EOS Utility, Windows Photos, or other camera apps and retry. Windows uses native WPD plug-and-play (no Zadig required unless using WinUSB fallback)."
                 )
             };
             ViewfinderCopy {
-                headline: "Camera claimed by another driver".to_string(),
+                headline: "Camera busy or claimed".to_string(),
                 detail,
             }
         }
@@ -2085,7 +2085,7 @@ mod tests {
                 OperatorState::Claimed,
                 None,
                 Some("claimed by EOS Utility"),
-                "Zadig",
+                "EOS Utility",
             ),
             (
                 OperatorState::Error,
@@ -2120,8 +2120,8 @@ mod tests {
         }
 
         let claimed = viewfinder_message(OperatorState::Claimed, None, None);
-        assert!(claimed.detail.contains("Zadig"));
-        assert!(claimed.detail.contains("WinUSB"));
+        assert!(claimed.detail.contains("WPD"));
+        assert!(claimed.detail.contains("EOS Utility"));
     }
 
     #[test]

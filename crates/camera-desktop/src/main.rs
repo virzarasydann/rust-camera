@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Entry point for the Prithalize Cam desktop utility.
 
 mod app;

@@ -31,7 +31,7 @@ use crate::ptp::{
     OP_GET_DEVICE_INFO, OP_GET_PARTIAL_OBJECT, OP_GET_STORAGE_IDS,
     OP_OPEN_SESSION, PREAMBLE_STORAGE_ID,
 };
-use crate::usb::{UsbTransport, CANON_VENDOR_ID};
+use crate::transport::Transport;
 
 /// PTP session ID used for every session this crate opens.
 const SESSION_ID: u32 = 1;
@@ -196,7 +196,7 @@ fn clear_live_view_state(live_view_started: &Cell<bool>, stop: impl FnOnce()) {
 /// (`0x9160`), restores `0xD11C` back to `2` (SD card), and drains the
 /// resulting property-changed events so errors never leave the camera stuck
 /// in Host-only capture mode.
-struct CaptureCleanupGuard<'a>(&'a UsbTransport);
+struct CaptureCleanupGuard<'a>(&'a Transport);
 
 impl Drop for CaptureCleanupGuard<'_> {
     fn drop(&mut self) {
@@ -212,9 +212,9 @@ impl Drop for CaptureCleanupGuard<'_> {
     }
 }
 
-/// An open Canon camera: USB device claimed, PTP session open.
+/// An open Canon camera: USB/WPD device claimed, PTP session open.
 pub struct Camera {
-    transport: UsbTransport,
+    transport: Transport,
     info: DeviceInfo,
     /// True once live view has been started and not yet stopped.
     /// `Cell` because `live_view_frame` takes `&self`, like
@@ -226,27 +226,32 @@ impl Camera {
     /// Discover and open the camera.
     ///
     /// Exactly one Canon device (VID 0x04a9) must be present.
+    /// On Windows, uses native WPD (zero Zadig) first and falls back to
+    /// `rusb` (`WinUSB`) if WPD sees no Canon device.
     /// No camera -> `NotFound`. Several -> `MultipleDevices`, with
     /// the product IDs, so the caller can pick one with
-    /// `open_with_pid` after checking `lsusb`.
+    /// `open_with_pid`.
     pub fn open() -> Result<Self, CameraError> {
-        let pids = UsbTransport::product_ids_for_vendor(CANON_VENDOR_ID)?;
-        match pids.len() {
-            0 => Err(CameraError::NotFound),
-            1 => Self::open_with_pid(pids[0]),
-            _ => Err(CameraError::MultipleDevices(pids)),
-        }
+        let transport = Transport::open_canon()?;
+        Self::open_with_transport(transport)
     }
 
     /// Open the Canon device with the given product ID.
     /// The PID comes from the caller (for example from `lsusb` on the
     /// user's laptop); it is never guessed here.
     pub fn open_with_pid(product_id: u16) -> Result<Self, CameraError> {
-        let transport = UsbTransport::open(CANON_VENDOR_ID, product_id)?;
+        let transport = Transport::open_canon_with_pid(product_id)?;
+        Self::open_with_transport(transport)
+    }
+
+    fn open_with_transport(transport: Transport) -> Result<Self, CameraError> {
         // If anything fails after the session opens, close the session
-        // best effort before returning the error.
+        // best effort (only when we own OpenSession/CloseSession).
+        let manages_session = transport.manages_session();
         let result = (|| -> Result<DeviceInfo, CameraError> {
-            transport.command_no_data(OP_OPEN_SESSION, &[SESSION_ID])?;
+            if !manages_session {
+                transport.command_no_data(OP_OPEN_SESSION, &[SESSION_ID])?;
+            }
             let data = transport.command_with_data(OP_GET_DEVICE_INFO, &[])?;
             parse_device_info(&data)
         })();
@@ -257,7 +262,9 @@ impl Camera {
                 live_view_started: Cell::new(false),
             }),
             Err(err) => {
-                let _ = transport.command_no_data(OP_CLOSE_SESSION, &[]);
+                if !manages_session {
+                    let _ = transport.command_no_data(OP_CLOSE_SESSION, &[]);
+                }
                 Err(err)
             }
         }
@@ -687,7 +694,9 @@ impl Drop for Camera {
         let _ = self
             .transport
             .command_no_data(OP_EOS_SET_REMOTE_MODE, &[1]);
-        let _ = self.transport.command_no_data(OP_CLOSE_SESSION, &[]);
+        if !self.transport.manages_session() {
+            let _ = self.transport.command_no_data(OP_CLOSE_SESSION, &[]);
+        }
     }
 }
 

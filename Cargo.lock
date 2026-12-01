@@ -754,6 +754,7 @@ name = "camera-core"
 version = "0.1.0"
 dependencies = [
  "rusb",
+ "windows",
 ]
 
 [[package]]

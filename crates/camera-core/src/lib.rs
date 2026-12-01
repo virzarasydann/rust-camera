@@ -10,7 +10,9 @@ pub mod camera;
 pub mod error;
 pub mod liveview;
 pub mod ptp;
+pub mod transport;
 pub mod usb;
+pub mod wpd;
 
 pub use camera::{Camera, CameraBackend, CaptureResult};
 pub use error::CameraError;

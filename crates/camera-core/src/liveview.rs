@@ -45,7 +45,7 @@ use crate::ptp::{
     OP_EOS_GET_VIEWFINDER_DATA, OP_EOS_SET_DEVICE_PROP_VALUE_EX,
     OP_EOS_SET_EVENT_MODE, OP_EOS_SET_REMOTE_MODE, RC_CANON_NOT_READY,
 };
-use crate::usb::UsbTransport;
+use crate::transport::Transport;
 
 /// EOS viewfinder output device property (0xD1B0).
 /// Measured: the preview debug log shows 0x9110 setting this
@@ -99,7 +99,7 @@ fn is_retryable_live_view_error(err: &CameraError) -> bool {
 /// (0x9151): the measured sequence has none on this body.
 /// The dial must be in a photo mode; still shooting is invalid
 /// in Movie mode.
-pub fn start_live_view(transport: &UsbTransport) -> Result<(), CameraError> {
+pub fn start_live_view(transport: &Transport) -> Result<(), CameraError> {
     transport.command_no_data(OP_EOS_SET_REMOTE_MODE, &[1])?;
     transport.command_no_data(OP_EOS_SET_EVENT_MODE, &[1])?;
     // Measured init: EOS 0x9110, no command params, 12-byte
@@ -124,7 +124,7 @@ pub fn start_live_view(transport: &UsbTransport) -> Result<(), CameraError> {
 /// target to card and closes the session — those steps belong
 /// to the session teardown, not here). No TerminateViewfinder
 /// (0x9152): the measured sequence has none on this body.
-pub fn stop_live_view(transport: &UsbTransport) {
+pub fn stop_live_view(transport: &Transport) {
     let payload = encode_eos_set_device_prop_value_ex(
         PROP_EOS_VF_OUTPUT as u32,
         VF_OUTPUT_OFF,
@@ -140,7 +140,7 @@ pub fn stop_live_view(transport: &UsbTransport) {
 /// are ignored. The measured loop polls GetEvent before every
 /// GetViewFinderData attempt; the poll only lets the camera
 /// advance its event state, it never decides anything.
-fn poll_event(transport: &UsbTransport) {
+fn poll_event(transport: &Transport) {
     let _ = transport.command(OP_EOS_GET_EVENT, &[]);
 }
 
@@ -153,7 +153,7 @@ fn poll_event(transport: &UsbTransport) {
 /// frame). A real transport or PTP error other than NotReady
 /// is returned immediately. After the budget is exhausted,
 /// returns `Protocol`: the camera never produced a frame.
-pub fn fetch_frame(transport: &UsbTransport) -> Result<Vec<u8>, CameraError> {
+pub fn fetch_frame(transport: &Transport) -> Result<Vec<u8>, CameraError> {
     for attempt in 0..MAX_FRAME_ATTEMPTS {
         poll_event(transport);
         match transport.command_with_data(

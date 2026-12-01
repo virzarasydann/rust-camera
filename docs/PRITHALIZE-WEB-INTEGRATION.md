@@ -267,11 +267,11 @@ Minimal template markup in `LiveCamera.vue`:
 1. **Home Linux host (`https://prithalize.my.id`)**
    - Verify the Vue frontend and NestJS backend are running and `POST /galleries/upload` is reachable from the Market Day laptop.
 2. **Booth laptop (Windows)**
-   - Ensure the WinUSB driver is installed once via Zadig for Canon EOS 3000D (`04a9:32d9`).
-   - Confirm Canon EOS Utility or any other camera tool is closed before starting the bridge.
+   - Install `PrithalizeCam-Setup-x64.exe` from GitHub Releases (or extract the portable `.zip`). No Zadig driver replacement is required; the app uses Windows native WPD plug-and-play and automatically falls back to WinUSB if already installed.
+   - Confirm Canon EOS Utility, Windows Photos, or any other camera tool is closed before starting the bridge.
    - Plug in the Canon EOS 3000D with a USB Mini-B cable and switch the camera on.
    - Set the camera mode dial to `P`, `Av`, `Tv`, or `M` (still shooting is invalid in Movie mode) and keep camera Wi-Fi disabled.
-   - Launch `prithalize-cam-desktop.exe` and click **Start Bridge**.
+   - Launch **Prithalize Cam** (`prithalize-cam-desktop.exe`) and click **Start Bridge**.
    - Confirm the status shows `Canon EOS 3000D`, Live View appears in the studio window, and one **Test 18MP Capture** succeeds.
 3. **Browser (`Chrome` or `Edge`)**
    - Open `https://prithalize.my.id`.
