@@ -67,11 +67,19 @@ pub trait CameraBackend: Send {
 /// event after firing the shutter: 300 polls x 50 ms = 15 s, matching
 /// libgphoto2's ~50 ms EOS_GetEvent polling cadence in usbmon-gphoto2.txt.
 const CAPTURE_EVENT_POLLS: usize = 300;
+/// Initial poll window (80 x 50 ms = 4 s) after standard AF shutter release.
+/// If no `0xC186` arrives within this window (for example when One-Shot AF
+/// fails to lock on a close or dim subject and the camera silently refuses
+/// shutter release), `capture_to` retries once with non-AF release (`param2 = 1`).
+const PRIMARY_TRANSFER_POLLS: usize = 80;
+const FALLBACK_TRANSFER_POLLS: usize = CAPTURE_EVENT_POLLS - PRIMARY_TRANSFER_POLLS;
 const CAPTURE_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Number of EOS_GetEvent drains between half-press (1, 0) and full-press
-/// (2, 0), matching usbmon-gphoto2.txt (tids 29-30).
+/// Number of EOS_GetEvent drains between half-press and full-press,
+/// matching usbmon-gphoto2.txt (tids 29-30), with a brief settle gap so
+/// focus events finish arriving before full-press.
 const INTER_RELEASE_DRAIN_POLLS: usize = 2;
+const INTER_RELEASE_SETTLE_WAIT: Duration = Duration::from_millis(40);
 
 /// Number of post-transfer EOS_GetEvent polls used to catch and cancel any
 /// trailing non-JPEG (CR2) transfer request in RAW+JPEG mode.
@@ -79,8 +87,24 @@ const POST_TRANSFER_DRAIN_POLLS: usize = 5;
 const POST_TRANSFER_DRAIN_WAIT: Duration = Duration::from_millis(25);
 
 /// Full-press retries when the camera answers PTP Device Busy (0x2019).
-const FULL_PRESS_RETRIES: usize = 3;
+const FULL_PRESS_RETRIES: usize = 5;
 const FULL_PRESS_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Second parameter to `EOS_RemoteReleaseOn` (0x9128) per libgphoto2:
+/// `0` = AF enabled, `1` = MF / non-AF release (fires without AF lock).
+const REMOTE_RELEASE_AF: u32 = 0;
+const REMOTE_RELEASE_NON_AF: u32 = 1;
+
+/// True when the primary AF shutter release produced neither a JPEG nor
+/// non-JPEG transfer request and no queued transfer requests are waiting,
+/// meaning the camera likely refused shutter release on AF failure.
+fn should_run_non_af_fallback(
+    jpeg_found: bool,
+    saw_non_jpeg: bool,
+    pending_count: usize,
+) -> bool {
+    !jpeg_found && !saw_non_jpeg && pending_count == 0
+}
 
 /// PTP response code for Device Busy.
 const RC_DEVICE_BUSY: u16 = 0x2019;
@@ -409,101 +433,59 @@ impl Camera {
             eprintln!("[cam +{}ms] setup done", t0.elapsed().as_millis());
         }
 
-        // Shutter release (usbmon-gphoto2.txt tids 28-35): half-press,
-        // 2x GetEvent, full-press (with Device Busy retry), ReleaseOff(2),
-        // GetEvent, ReleaseOff(1), GetEvent.
-        let hp_start = std::time::Instant::now();
-        self.transport
-            .command_no_data(OP_EOS_REMOTE_RELEASE_ON, &[1, 0])?;
-        if debug {
-            eprintln!(
-                "[cam +{}ms] half-press OK in {}ms",
-                t0.elapsed().as_millis(),
-                hp_start.elapsed().as_millis()
-            );
-        }
-        for i in 0..INTER_RELEASE_DRAIN_POLLS {
-            let p = self.get_event_payload();
+        // Primary shutter release with AF enabled (`param2 = 0`), then wait
+        // up to 4 s for Canon's `0xC186` (`RequestObjectTransfer`).
+        let mut pending_requests = Vec::new();
+        self.trigger_shutter(REMOTE_RELEASE_AF, &mut pending_requests, debug, &t0)?;
+
+        let mut saw_non_jpeg = false;
+        let mut jpeg_request = self.poll_for_jpeg_transfer(
+            &mut pending_requests,
+            &mut saw_non_jpeg,
+            PRIMARY_TRANSFER_POLLS,
+            debug,
+            &t0,
+        )?;
+
+        // When One-Shot AF cannot lock (e.g. close subject or dim light),
+        // the 3000D returns RC_OK to RemoteReleaseOn(2, 0) without firing
+        // the shutter. Cancel AF, check once more for any late 0xC186, and
+        // retry once with non-AF release (`param2 = 1`) so capture succeeds.
+        if should_run_non_af_fallback(jpeg_request.is_some(), saw_non_jpeg, pending_requests.len()) {
             if debug {
                 eprintln!(
-                    "[cam +{}ms] inter-release drain {i}: {}",
-                    t0.elapsed().as_millis(),
-                    format_eos_event_summary(p.as_deref())
+                    "[cam +{}ms] no 0xC186 after AF release; retrying non-AF release",
+                    t0.elapsed().as_millis()
                 );
             }
-        }
-        let mut attempt = 0;
-        let fp_start = std::time::Instant::now();
-        let full_press = loop {
-            match self
-                .transport
-                .command_no_data(OP_EOS_REMOTE_RELEASE_ON, &[2, 0])
-            {
-                Ok(()) => {
-                    if debug {
-                        eprintln!(
-                            "[cam +{}ms] full-press OK in {}ms (retries={attempt})",
-                            t0.elapsed().as_millis(),
-                            fp_start.elapsed().as_millis()
-                        );
+            let _ = self.transport.command_no_data(OP_EOS_AF_CANCEL, &[]);
+            for _ in 0..INTER_RELEASE_DRAIN_POLLS {
+                self.poll_transfer_requests_logged(&mut pending_requests, debug, &t0, "af-cancel")?;
+            }
+            if pending_requests.is_empty() {
+                if let Err(err) =
+                    self.trigger_shutter(REMOTE_RELEASE_NON_AF, &mut pending_requests, debug, &t0)
+                {
+                    if err.is_disconnect() {
+                        return Err(err);
                     }
-                    break Ok(());
-                }
-                Err(err) if is_device_busy(&err) && attempt < FULL_PRESS_RETRIES => {
-                    attempt += 1;
                     if debug {
                         eprintln!(
-                            "[cam +{}ms] full-press BUSY, retry {attempt}",
+                            "[cam +{}ms] non-AF fallback release error (ignored): {err}",
                             t0.elapsed().as_millis()
                         );
                     }
-                    std::thread::sleep(FULL_PRESS_RETRY_INTERVAL);
-                    self.drain_events(INTER_RELEASE_DRAIN_POLLS);
                 }
-                Err(err) => break Err(err),
             }
-        };
-        if let Err(err) = full_press {
-            let _ = self
-                .transport
-                .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[2]);
-            let _ = self
-                .transport
-                .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[1]);
-            return Err(err);
+            jpeg_request = self.poll_for_jpeg_transfer(
+                &mut pending_requests,
+                &mut saw_non_jpeg,
+                FALLBACK_TRANSFER_POLLS,
+                debug,
+                &t0,
+            )?;
         }
-        let mut pending_requests = Vec::new();
-        self.transport
-            .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[2])?;
-        self.poll_transfer_requests_logged(&mut pending_requests, debug, &t0, "off-2")?;
-        self.transport
-            .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[1])?;
-        self.poll_transfer_requests_logged(&mut pending_requests, debug, &t0, "off-1")?;
 
-        // Wait for Canon's 0xC186 (RequestObjectTransfer) carrying the
-        // captured SDRAM JPEG handle and exact compressed byte size.
-        let mut saw_non_jpeg = false;
-        let mut jpeg_request: Option<EosTransferRequest> = None;
-        for round in 0..CAPTURE_EVENT_POLLS {
-            if !pending_requests.is_empty() {
-                let (picked, cancels) = partition_transfer_requests(&pending_requests);
-                pending_requests.clear();
-                for handle in cancels {
-                    saw_non_jpeg = true;
-                    let _ = self
-                        .transport
-                        .command_no_data(OP_EOS_CANCEL_TRANSFER, &[handle]);
-                }
-                if picked.is_some() {
-                    jpeg_request = picked;
-                    break;
-                }
-            }
-            if round + 1 < CAPTURE_EVENT_POLLS {
-                std::thread::sleep(CAPTURE_EVENT_POLL_INTERVAL);
-                self.poll_transfer_requests_logged(&mut pending_requests, debug, &t0, "poll")?;
-            }
-        }
         let req = jpeg_request.ok_or_else(|| {
             if saw_non_jpeg {
                 CameraError::Protocol(
@@ -512,7 +494,8 @@ impl Camera {
                 )
             } else {
                 CameraError::Protocol(
-                    "capture produced no transfer request from camera".to_string(),
+                    "capture produced no transfer request from camera (AF may have failed to lock; check subject distance or lighting)"
+                        .to_string(),
                 )
             }
         })?;
@@ -583,6 +566,125 @@ impl Camera {
             Ok((_response, data)) => data.map(|container| container.payload),
             Err(_) => None,
         }
+    }
+
+    /// Execute half-press, inter-release focus settle, full-press (with
+    /// `0x2019` Device Busy retries), and button releases while preserving
+    /// any `0xC186` transfer requests seen in `EOS_GetEvent` payloads.
+    fn trigger_shutter(
+        &self,
+        af_mode: u32,
+        pending_requests: &mut Vec<EosTransferRequest>,
+        debug: bool,
+        t0: &std::time::Instant,
+    ) -> Result<(), CameraError> {
+        let hp_start = std::time::Instant::now();
+        self.transport
+            .command_no_data(OP_EOS_REMOTE_RELEASE_ON, &[1, af_mode])?;
+        if debug {
+            eprintln!(
+                "[cam +{}ms] half-press(af={af_mode}) OK in {}ms",
+                t0.elapsed().as_millis(),
+                hp_start.elapsed().as_millis()
+            );
+        }
+        for i in 0..INTER_RELEASE_DRAIN_POLLS {
+            if i > 0 {
+                std::thread::sleep(INTER_RELEASE_SETTLE_WAIT);
+            }
+            self.poll_transfer_requests_logged(
+                pending_requests,
+                debug,
+                t0,
+                "inter-release",
+            )?;
+        }
+        let mut attempt = 0;
+        let fp_start = std::time::Instant::now();
+        let full_press = loop {
+            match self
+                .transport
+                .command_no_data(OP_EOS_REMOTE_RELEASE_ON, &[2, af_mode])
+            {
+                Ok(()) => {
+                    if debug {
+                        eprintln!(
+                            "[cam +{}ms] full-press(af={af_mode}) OK in {}ms (retries={attempt})",
+                            t0.elapsed().as_millis(),
+                            fp_start.elapsed().as_millis()
+                        );
+                    }
+                    break Ok(());
+                }
+                Err(err) if is_device_busy(&err) && attempt < FULL_PRESS_RETRIES => {
+                    attempt += 1;
+                    if debug {
+                        eprintln!(
+                            "[cam +{}ms] full-press(af={af_mode}) BUSY, retry {attempt}",
+                            t0.elapsed().as_millis()
+                        );
+                    }
+                    std::thread::sleep(FULL_PRESS_RETRY_INTERVAL);
+                    for _ in 0..INTER_RELEASE_DRAIN_POLLS {
+                        self.poll_transfer_requests_logged(
+                            pending_requests,
+                            debug,
+                            t0,
+                            "fp-retry",
+                        )?;
+                    }
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        if let Err(err) = full_press {
+            let _ = self
+                .transport
+                .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[2]);
+            let _ = self
+                .transport
+                .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[1]);
+            return Err(err);
+        }
+        self.transport
+            .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[2])?;
+        self.poll_transfer_requests_logged(pending_requests, debug, t0, "off-2")?;
+        self.transport
+            .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[1])?;
+        self.poll_transfer_requests_logged(pending_requests, debug, t0, "off-1")?;
+        Ok(())
+    }
+
+    /// Poll `EOS_GetEvent` up to `rounds` times (50 ms cadence) for a JPEG
+    /// `0xC186` transfer request, cancelling any non-JPEG handles along the way.
+    fn poll_for_jpeg_transfer(
+        &self,
+        pending_requests: &mut Vec<EosTransferRequest>,
+        saw_non_jpeg: &mut bool,
+        rounds: usize,
+        debug: bool,
+        t0: &std::time::Instant,
+    ) -> Result<Option<EosTransferRequest>, CameraError> {
+        for round in 0..rounds {
+            if !pending_requests.is_empty() {
+                let (picked, cancels) = partition_transfer_requests(pending_requests);
+                pending_requests.clear();
+                for handle in cancels {
+                    *saw_non_jpeg = true;
+                    let _ = self
+                        .transport
+                        .command_no_data(OP_EOS_CANCEL_TRANSFER, &[handle]);
+                }
+                if picked.is_some() {
+                    return Ok(picked);
+                }
+            }
+            if round + 1 < rounds {
+                std::thread::sleep(CAPTURE_EVENT_POLL_INTERVAL);
+                self.poll_transfer_requests_logged(pending_requests, debug, t0, "poll")?;
+            }
+        }
+        Ok(None)
     }
 
     /// Poll EOS_GetEvent `count` times and discard payloads so camera
@@ -806,5 +908,13 @@ mod tests {
         fn assert_backend<T: CameraBackend + Send>() {}
         assert_backend::<Camera>();
         let _boxed: Option<Box<dyn CameraBackend>> = None;
+    }
+
+    #[test]
+    fn non_af_fallback_runs_only_when_no_transfer_requests_arrived() {
+        assert!(should_run_non_af_fallback(false, false, 0));
+        assert!(!should_run_non_af_fallback(true, false, 0));
+        assert!(!should_run_non_af_fallback(false, true, 0));
+        assert!(!should_run_non_af_fallback(false, false, 1));
     }
 }

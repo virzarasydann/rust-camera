@@ -23,7 +23,7 @@ use crate::theme::{apply_theme, Palette, ThemeMode};
 pub const DEFAULT_BRIDGE_PORT: u16 = 4001;
 pub const DEFAULT_BRIDGE_URL: &str = "http://127.0.0.1:4001";
 pub const WEBSITE_URL: &str = "https://prithalize.my.id";
-pub const DEFAULT_MIRROR_SETTLE: Duration = Duration::from_millis(600);
+pub const DEFAULT_MIRROR_SETTLE: Duration = Duration::from_millis(900);
 
 const COPIED_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
 const STACK_BREAKPOINT_WIDTH: f32 = 760.0;

@@ -27,7 +27,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 const DEFAULT_BRIDGE_ADDR: [u8; 4] = [127, 0, 0, 1];
 const DEFAULT_BRIDGE_PORT: u16 = 4001;
-const DEFAULT_MIRROR_SETTLE: Duration = Duration::from_millis(600);
+const DEFAULT_MIRROR_SETTLE: Duration = Duration::from_millis(900);
 
 /// Handle to an embedded HTTP bridge running on an internal Tokio runtime thread.
 pub struct ServerHandle {

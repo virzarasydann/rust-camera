@@ -117,22 +117,60 @@ pub fn start_live_view(transport: &Transport) -> Result<(), CameraError> {
     Ok(())
 }
 
+/// Retries when stopping Live View hits transient Device Busy (0x2019)
+/// right after a GetViewFinderData frame.
+const STOP_LV_MAX_ATTEMPTS: usize = 5;
+const STOP_LV_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const STOP_LV_DRAIN_POLLS: usize = 2;
+
+/// Retryable stop-Live-View helper: retries transient busy/not-ready errors
+/// and drains camera events once `0xD1B0 = 0` succeeds so the mirror drop
+/// completes cleanly before still capture starts.
+fn stop_live_view_with(
+    mut send_off: impl FnMut() -> Result<(), CameraError>,
+    mut drain: impl FnMut(),
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    for attempt in 0..STOP_LV_MAX_ATTEMPTS {
+        match send_off() {
+            Ok(()) => {
+                for _ in 0..STOP_LV_DRAIN_POLLS {
+                    drain();
+                }
+                return true;
+            }
+            Err(ref err) if is_retryable_live_view_error(err) => {
+                if attempt + 1 < STOP_LV_MAX_ATTEMPTS {
+                    sleep(STOP_LV_RETRY_INTERVAL);
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// Stop live view. Best effort: errors are ignored because this
 /// also runs from `Camera::drop`. Sends 0x9110 property 0xD1B0
-/// = 0 (Live View off), matching digiCamControl's StopLiveView
-/// and the measured teardown (which then returns the capture
-/// target to card and closes the session — those steps belong
-/// to the session teardown, not here). No TerminateViewfinder
+/// = 0 (Live View off), retrying transient `0x2019` Device Busy
+/// responses and draining EOS events so the mirror drop finishes
+/// cleanly before a still capture begins. No TerminateViewfinder
 /// (0x9152): the measured sequence has none on this body.
 pub fn stop_live_view(transport: &Transport) {
     let payload = encode_eos_set_device_prop_value_ex(
         PROP_EOS_VF_OUTPUT as u32,
         VF_OUTPUT_OFF,
     );
-    let _ = transport.command_with_data_out(
-        OP_EOS_SET_DEVICE_PROP_VALUE_EX,
-        &[],
-        &payload,
+    let _ = stop_live_view_with(
+        || {
+            transport.command_with_data_out(
+                OP_EOS_SET_DEVICE_PROP_VALUE_EX,
+                &[],
+                &payload,
+            )
+        },
+        || poll_event(transport),
+        std::thread::sleep,
     );
 }
 
@@ -230,5 +268,45 @@ mod tests {
         assert!(!is_retryable_live_view_error(&CameraError::Usb(
             "No such device".to_string()
         )));
+    }
+
+    #[test]
+    fn stop_live_view_retries_busy_and_drains_on_success() {
+        let mut attempts = 0usize;
+        let mut drains = 0usize;
+        let mut sleeps = 0usize;
+        let ok = stop_live_view_with(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(CameraError::Ptp(RC_DEVICE_BUSY))
+                } else {
+                    Ok(())
+                }
+            },
+            || drains += 1,
+            |_| sleeps += 1,
+        );
+        assert!(ok);
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, 2);
+        assert_eq!(drains, STOP_LV_DRAIN_POLLS);
+
+        // Fatal USB disconnect stops immediately without sleeping or draining.
+        let mut fatal_attempts = 0usize;
+        let mut fatal_drains = 0usize;
+        let mut fatal_sleeps = 0usize;
+        let ok_fatal = stop_live_view_with(
+            || {
+                fatal_attempts += 1;
+                Err(CameraError::Usb("No such device".to_string()))
+            },
+            || fatal_drains += 1,
+            |_| fatal_sleeps += 1,
+        );
+        assert!(!ok_fatal);
+        assert_eq!(fatal_attempts, 1);
+        assert_eq!(fatal_sleeps, 0);
+        assert_eq!(fatal_drains, 0);
     }
 }
