@@ -86,6 +86,14 @@ const INTER_RELEASE_SETTLE_WAIT: Duration = Duration::from_millis(40);
 const POST_TRANSFER_DRAIN_POLLS: usize = 5;
 const POST_TRANSFER_DRAIN_WAIT: Duration = Duration::from_millis(25);
 
+/// Retries for capture setup, release-off, and transfer commands when the
+/// camera returns transient PTP Device Busy (0x2019).
+const CAPTURE_BUSY_ATTEMPTS: usize = 10;
+const CAPTURE_BUSY_DELAY: Duration = Duration::from_millis(100);
+/// Settle wait after `EOS_AfCancel` before issuing the non-AF fallback shutter
+/// so the lens AF motor stops cleanly and does not answer `0x2019`.
+const AF_CANCEL_SETTLE_WAIT: Duration = Duration::from_millis(150);
+
 /// Full-press retries when the camera answers PTP Device Busy (0x2019).
 const FULL_PRESS_RETRIES: usize = 5;
 const FULL_PRESS_RETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -224,12 +232,19 @@ struct CaptureCleanupGuard<'a>(&'a Transport);
 
 impl Drop for CaptureCleanupGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.0.command_no_data(OP_EOS_AF_CANCEL, &[]);
+        let _ = self.0.command_no_data_retry_busy(
+            OP_EOS_AF_CANCEL,
+            &[],
+            3,
+            Duration::from_millis(50),
+        );
         let payload = encode_eos_set_device_prop_value_ex(EOS_PROP_CAPTURE_TARGET, 2);
-        let _ = self.0.command_with_data_out(
+        let _ = self.0.command_with_data_out_retry_busy(
             OP_EOS_SET_DEVICE_PROP_VALUE_EX,
             &[],
             &payload,
+            3,
+            Duration::from_millis(50),
         );
         let _ = self.0.command(OP_EOS_GET_EVENT, &[]);
         let _ = self.0.command(OP_EOS_GET_EVENT, &[]);
@@ -388,77 +403,155 @@ impl Camera {
         // this session (Live View active during still capture triggers
         // 0x2019 Device Busy on the 3000D).
         self.stop_live_view();
-        // Measured capture setup (usbmon-gphoto2.txt tids 2-27).
-        self.transport
-            .command_no_data(OP_EOS_SET_REMOTE_MODE, &[1])?;
-        let _ = self.transport.command_with_data(OP_GET_STORAGE_IDS, &[])?;
-        let _ = self.transport.command_with_data(OP_GET_STORAGE_IDS, &[])?;
-        let _ = self.transport.command_with_data(
+        // Measured capture setup (usbmon-gphoto2.txt tids 2-27), retrying
+        // transient 0x2019 Device Busy responses after Live View or prior shot.
+        self.transport.command_no_data_retry_busy(
+            OP_EOS_SET_REMOTE_MODE,
+            &[1],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
+        let _ = self.transport.command_with_data_retry_busy(
+            OP_GET_STORAGE_IDS,
+            &[],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
+        let _ = self.transport.command_with_data_retry_busy(
+            OP_GET_STORAGE_IDS,
+            &[],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
+        let _ = self.transport.command_with_data_retry_busy(
             OP_EOS_GET_OBJECT_INFO_EX,
             &[PREAMBLE_STORAGE_ID, 0xFFFF_FFFF, 0x100000],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
         )?;
-        let _ = self.transport.command_with_data(
+        let _ = self.transport.command_with_data_retry_busy(
             OP_EOS_GET_OBJECT_INFO_EX,
             &[PREAMBLE_STORAGE_ID, 0xFFFF_FFFF, 0x100000],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
         )?;
-        self.transport
-            .command_no_data(OP_EOS_SET_REMOTE_MODE, &[1])?;
-        self.transport
-            .command_no_data(OP_EOS_SET_EVENT_MODE, &[1])?;
-        self.transport
-            .command_no_data(OP_EOS_SET_REQUEST_OLC_INFO_GROUP, &[0x1fff])?;
+        self.transport.command_no_data_retry_busy(
+            OP_EOS_SET_REMOTE_MODE,
+            &[1],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
+        self.transport.command_no_data_retry_busy(
+            OP_EOS_SET_EVENT_MODE,
+            &[1],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
+        self.transport.command_no_data_retry_busy(
+            OP_EOS_SET_REQUEST_OLC_INFO_GROUP,
+            &[0x1fff],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
         self.drain_events(2);
         for prop in [0xd115, 0xd1d0, 0xd1d1, 0xd1af] {
-            self.transport
-                .command_no_data(OP_EOS_REQUEST_DEVICE_PROP_VALUE, &[prop])?;
+            self.transport.command_no_data_retry_busy(
+                OP_EOS_REQUEST_DEVICE_PROP_VALUE,
+                &[prop],
+                CAPTURE_BUSY_ATTEMPTS,
+                CAPTURE_BUSY_DELAY,
+            )?;
         }
-        let _ = self
-            .transport
-            .command_with_data(OP_EOS_GET_DEVICE_INFO_EX, &[])?;
+        let _ = self.transport.command_with_data_retry_busy(
+            OP_EOS_GET_DEVICE_INFO_EX,
+            &[],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
         self.drain_events(2);
         self.set_capture_target(4)?;
         let _cleanup = CaptureCleanupGuard(&self.transport);
-        self.transport
-            .command_no_data(OP_EOS_PCHDD_CAPACITY, &[0x0fff_ffff, 0x1000, 0x1])?;
+        self.transport.command_no_data_retry_busy(
+            OP_EOS_PCHDD_CAPACITY,
+            &[0x0fff_ffff, 0x1000, 0x1],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
         self.drain_events(2);
-        let _ = self.transport.command_with_data(OP_GET_DEVICE_INFO, &[])?;
-        let _ = self
-            .transport
-            .command_with_data(OP_EOS_GET_STORAGE_IDS, &[])?;
-        let _ = self
-            .transport
-            .command_with_data(OP_EOS_GET_STORAGE_INFO, &[PREAMBLE_STORAGE_ID])?;
+        let _ = self.transport.command_with_data_retry_busy(
+            OP_GET_DEVICE_INFO,
+            &[],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
+        let _ = self.transport.command_with_data_retry_busy(
+            OP_EOS_GET_STORAGE_IDS,
+            &[],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
+        let _ = self.transport.command_with_data_retry_busy(
+            OP_EOS_GET_STORAGE_INFO,
+            &[PREAMBLE_STORAGE_ID],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
         self.drain_events(2);
         if debug {
             eprintln!("[cam +{}ms] setup done", t0.elapsed().as_millis());
         }
 
-        // Primary shutter release with AF enabled (`param2 = 0`), then wait
-        // up to 4 s for Canon's `0xC186` (`RequestObjectTransfer`).
+        // Primary shutter release with AF enabled (`param2 = 0`).
+        // If AF release hits `0x2019` Device Busy (common when lens cannot lock
+        // on a close subject), skip the 4 s wait and fall straight back to
+        // non-AF release (`param2 = 1`).
         let mut pending_requests = Vec::new();
-        self.trigger_shutter(REMOTE_RELEASE_AF, &mut pending_requests, debug, &t0)?;
+        let primary_busy =
+            match self.trigger_shutter(REMOTE_RELEASE_AF, &mut pending_requests, debug, &t0) {
+                Ok(()) => false,
+                Err(err) if is_device_busy(&err) => {
+                    if debug {
+                        eprintln!(
+                            "[cam +{}ms] AF release returned 0x2019 Device Busy; falling back to non-AF release",
+                            t0.elapsed().as_millis()
+                        );
+                    }
+                    true
+                }
+                Err(err) => return Err(err),
+            };
 
         let mut saw_non_jpeg = false;
-        let mut jpeg_request = self.poll_for_jpeg_transfer(
-            &mut pending_requests,
-            &mut saw_non_jpeg,
-            PRIMARY_TRANSFER_POLLS,
-            debug,
-            &t0,
-        )?;
+        let mut jpeg_request = if primary_busy {
+            None
+        } else {
+            self.poll_for_jpeg_transfer(
+                &mut pending_requests,
+                &mut saw_non_jpeg,
+                PRIMARY_TRANSFER_POLLS,
+                debug,
+                &t0,
+            )?
+        };
 
-        // When One-Shot AF cannot lock (e.g. close subject or dim light),
-        // the 3000D returns RC_OK to RemoteReleaseOn(2, 0) without firing
-        // the shutter. Cancel AF, check once more for any late 0xC186, and
-        // retry once with non-AF release (`param2 = 1`) so capture succeeds.
+        // When One-Shot AF cannot lock (either returning `0x2019` Device Busy
+        // or returning `RC_OK` without firing the shutter), cancel AF, let the
+        // AF motor settle briefly, check for any late `0xC186`, and retry once
+        // with non-AF release (`param2 = 1`) so capture succeeds.
         if should_run_non_af_fallback(jpeg_request.is_some(), saw_non_jpeg, pending_requests.len()) {
-            if debug {
+            if debug && !primary_busy {
                 eprintln!(
                     "[cam +{}ms] no 0xC186 after AF release; retrying non-AF release",
                     t0.elapsed().as_millis()
                 );
             }
-            let _ = self.transport.command_no_data(OP_EOS_AF_CANCEL, &[]);
+            let _ = self.transport.command_no_data_retry_busy(
+                OP_EOS_AF_CANCEL,
+                &[],
+                3,
+                Duration::from_millis(50),
+            );
+            std::thread::sleep(AF_CANCEL_SETTLE_WAIT);
             for _ in 0..INTER_RELEASE_DRAIN_POLLS {
                 self.poll_transfer_requests_logged(&mut pending_requests, debug, &t0, "af-cancel")?;
             }
@@ -516,14 +609,20 @@ impl Camera {
         }
         let mut data = Vec::with_capacity(total as usize);
         for (offset, len) in partial_chunk_plan(total) {
-            let chunk = self.transport.command_with_data(
+            let chunk = self.transport.command_with_data_retry_busy(
                 OP_GET_PARTIAL_OBJECT,
                 &[req.handle, offset, len],
+                5,
+                CAPTURE_BUSY_DELAY,
             )?;
             data.extend_from_slice(&chunk);
         }
-        self.transport
-            .command_no_data(OP_EOS_TRANSFER_COMPLETE, &[req.handle])?;
+        self.transport.command_no_data_retry_busy(
+            OP_EOS_TRANSFER_COMPLETE,
+            &[req.handle],
+            5,
+            CAPTURE_BUSY_DELAY,
+        )?;
         transfer_guard.disarm();
 
         // Drain post-transfer events and cancel any trailing non-JPEG
@@ -550,10 +649,12 @@ impl Camera {
     /// while capturing, 2 (SD card) otherwise.
     fn set_capture_target(&self, value: u32) -> Result<(), CameraError> {
         let payload = encode_eos_set_device_prop_value_ex(EOS_PROP_CAPTURE_TARGET, value);
-        self.transport.command_with_data_out(
+        self.transport.command_with_data_out_retry_busy(
             OP_EOS_SET_DEVICE_PROP_VALUE_EX,
             &[],
             &payload,
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
         )
     }
 
@@ -579,8 +680,12 @@ impl Camera {
         t0: &std::time::Instant,
     ) -> Result<(), CameraError> {
         let hp_start = std::time::Instant::now();
-        self.transport
-            .command_no_data(OP_EOS_REMOTE_RELEASE_ON, &[1, af_mode])?;
+        self.transport.command_no_data_retry_busy(
+            OP_EOS_REMOTE_RELEASE_ON,
+            &[1, af_mode],
+            CAPTURE_BUSY_ATTEMPTS,
+            CAPTURE_BUSY_DELAY,
+        )?;
         if debug {
             eprintln!(
                 "[cam +{}ms] half-press(af={af_mode}) OK in {}ms",
@@ -646,11 +751,19 @@ impl Camera {
                 .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[1]);
             return Err(err);
         }
-        self.transport
-            .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[2])?;
+        self.transport.command_no_data_retry_busy(
+            OP_EOS_REMOTE_RELEASE_OFF,
+            &[2],
+            5,
+            CAPTURE_BUSY_DELAY,
+        )?;
         self.poll_transfer_requests_logged(pending_requests, debug, t0, "off-2")?;
-        self.transport
-            .command_no_data(OP_EOS_REMOTE_RELEASE_OFF, &[1])?;
+        self.transport.command_no_data_retry_busy(
+            OP_EOS_REMOTE_RELEASE_OFF,
+            &[1],
+            5,
+            CAPTURE_BUSY_DELAY,
+        )?;
         self.poll_transfer_requests_logged(pending_requests, debug, t0, "off-1")?;
         Ok(())
     }

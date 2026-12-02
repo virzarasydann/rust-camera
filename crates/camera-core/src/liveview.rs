@@ -93,6 +93,11 @@ fn is_retryable_live_view_error(err: &CameraError) -> bool {
     )
 }
 
+/// Retries when starting Live View hits transient Device Busy (0x2019)
+/// right after a still capture completes.
+const START_LV_BUSY_ATTEMPTS: usize = 10;
+const START_LV_BUSY_DELAY: Duration = Duration::from_millis(100);
+
 /// Start live view on an already-open camera: remote mode on,
 /// event mode on, then SetDevicePropValueEx (0x9110) property
 /// 0xD1B0 = 2 (Live View output to PC). No InitiateViewfinder
@@ -100,8 +105,18 @@ fn is_retryable_live_view_error(err: &CameraError) -> bool {
 /// The dial must be in a photo mode; still shooting is invalid
 /// in Movie mode.
 pub fn start_live_view(transport: &Transport) -> Result<(), CameraError> {
-    transport.command_no_data(OP_EOS_SET_REMOTE_MODE, &[1])?;
-    transport.command_no_data(OP_EOS_SET_EVENT_MODE, &[1])?;
+    transport.command_no_data_retry_busy(
+        OP_EOS_SET_REMOTE_MODE,
+        &[1],
+        START_LV_BUSY_ATTEMPTS,
+        START_LV_BUSY_DELAY,
+    )?;
+    transport.command_no_data_retry_busy(
+        OP_EOS_SET_EVENT_MODE,
+        &[1],
+        START_LV_BUSY_ATTEMPTS,
+        START_LV_BUSY_DELAY,
+    )?;
     // Measured init: EOS 0x9110, no command params, 12-byte
     // data payload (0x0c, property, value). The standard PTP
     // 0x1016 encoding is not what libgphoto2 sends here.
@@ -109,10 +124,12 @@ pub fn start_live_view(transport: &Transport) -> Result<(), CameraError> {
         PROP_EOS_VF_OUTPUT as u32,
         VF_OUTPUT_PC,
     );
-    transport.command_with_data_out(
+    transport.command_with_data_out_retry_busy(
         OP_EOS_SET_DEVICE_PROP_VALUE_EX,
         &[],
         &payload,
+        START_LV_BUSY_ATTEMPTS,
+        START_LV_BUSY_DELAY,
     )?;
     Ok(())
 }
