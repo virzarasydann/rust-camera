@@ -69,6 +69,11 @@ pub trait CameraBackend: Send {
     fn live_view_frame(&self) -> Result<Vec<u8>, CameraError>;
     /// Capture a still photo and return the validated JPEG bytes in memory.
     fn capture_bytes(&self) -> Result<CapturedImage, CameraError>;
+    /// Capture a still photo in memory, optionally skipping AF (`skip_af = true`)
+    /// to fire immediately with non-AF release (`param2 = 1`).
+    fn capture_bytes_with_options(&self, _skip_af: bool) -> Result<CapturedImage, CameraError> {
+        self.capture_bytes()
+    }
     /// Capture a still photo and write the JPEG to `path`.
     fn capture_to(&self, path: &Path) -> Result<CaptureResult, CameraError> {
         let image = self.capture_bytes()?;
@@ -436,9 +441,16 @@ impl Camera {
         })
     }
 
-    /// Capture one still to camera SDRAM (`0xD11C = 4`) and return validated
+/// Capture one still to camera SDRAM (`0xD11C = 4`) and return validated
     /// JPEG bytes in memory without touching local disk.
     pub fn capture_bytes(&self) -> Result<CapturedImage, CameraError> {
+        self.capture_bytes_with_options(false)
+    }
+
+    /// Capture one still to camera SDRAM (`0xD11C = 4`) in memory. When
+    /// `skip_af` is true, sends non-AF release (`param2 = 1`) directly
+    /// without waiting for an AF lock or the 4 s AF fallback timeout.
+    pub fn capture_bytes_with_options(&self, skip_af: bool) -> Result<CapturedImage, CameraError> {
         let debug = std::env::var_os("CAMERA_DEBUG").is_some();
         let t0 = std::time::Instant::now();
         // Stop Live View if a previous preview/stream left it active on
@@ -543,83 +555,100 @@ impl Camera {
             eprintln!("[cam +{}ms] setup done", t0.elapsed().as_millis());
         }
 
-        // Primary shutter release with AF enabled (`param2 = 0`).
-        // If AF release hits `0x2019` Device Busy (common when lens cannot lock
-        // on a close subject), skip the 4 s wait and fall straight back to
-        // non-AF release (`param2 = 1`).
         let mut pending_requests = Vec::new();
-        let primary_busy =
-            match self.trigger_shutter(REMOTE_RELEASE_AF, &mut pending_requests, debug, &t0) {
-                Ok(()) => false,
-                Err(err) if is_device_busy(&err) => {
-                    if debug {
-                        eprintln!(
-                            "[cam +{}ms] AF release returned 0x2019 Device Busy; falling back to non-AF release",
-                            t0.elapsed().as_millis()
-                        );
-                    }
-                    true
-                }
-                Err(err) => return Err(err),
-            };
-
         let mut saw_non_jpeg = false;
-        let mut jpeg_request = if primary_busy {
-            None
-        } else {
+        let jpeg_request = if skip_af {
+            self.trigger_shutter(REMOTE_RELEASE_NON_AF, &mut pending_requests, debug, &t0)?;
             self.poll_for_jpeg_transfer(
                 &mut pending_requests,
                 &mut saw_non_jpeg,
-                PRIMARY_TRANSFER_POLLS,
+                CAPTURE_EVENT_POLLS,
                 debug,
                 &t0,
             )?
-        };
-
-        // When One-Shot AF cannot lock (either returning `0x2019` Device Busy
-        // or returning `RC_OK` without firing the shutter), cancel AF, let the
-        // AF motor settle briefly, check for any late `0xC186`, and retry once
-        // with non-AF release (`param2 = 1`) so capture succeeds.
-        if should_run_non_af_fallback(jpeg_request.is_some(), saw_non_jpeg, pending_requests.len()) {
-            if debug && !primary_busy {
-                eprintln!(
-                    "[cam +{}ms] no 0xC186 after AF release; retrying non-AF release",
-                    t0.elapsed().as_millis()
-                );
-            }
-            let _ = self.transport.command_no_data_retry_busy(
-                OP_EOS_AF_CANCEL,
-                &[],
-                3,
-                Duration::from_millis(50),
-            );
-            std::thread::sleep(AF_CANCEL_SETTLE_WAIT);
-            for _ in 0..INTER_RELEASE_DRAIN_POLLS {
-                self.poll_transfer_requests_logged(&mut pending_requests, debug, &t0, "af-cancel")?;
-            }
-            if pending_requests.is_empty() {
-                if let Err(err) =
-                    self.trigger_shutter(REMOTE_RELEASE_NON_AF, &mut pending_requests, debug, &t0)
-                {
-                    if err.is_disconnect() {
-                        return Err(err);
+        } else {
+            let primary_busy =
+                match self.trigger_shutter(REMOTE_RELEASE_AF, &mut pending_requests, debug, &t0) {
+                    Ok(()) => false,
+                    Err(err) if is_device_busy(&err) => {
+                        if debug {
+                            eprintln!(
+                                "[cam +{}ms] AF release returned 0x2019 Device Busy; falling back to non-AF release",
+                                t0.elapsed().as_millis()
+                            );
+                        }
+                        true
                     }
-                    if debug {
-                        eprintln!(
-                            "[cam +{}ms] non-AF fallback release error (ignored): {err}",
-                            t0.elapsed().as_millis()
-                        );
+                    Err(err) => return Err(err),
+                };
+
+            let primary_req = if primary_busy {
+                None
+            } else {
+                self.poll_for_jpeg_transfer(
+                    &mut pending_requests,
+                    &mut saw_non_jpeg,
+                    PRIMARY_TRANSFER_POLLS,
+                    debug,
+                    &t0,
+                )?
+            };
+
+            if should_run_non_af_fallback(
+                primary_req.is_some(),
+                saw_non_jpeg,
+                pending_requests.len(),
+            ) {
+                if debug && !primary_busy {
+                    eprintln!(
+                        "[cam +{}ms] no 0xC186 after AF release; retrying non-AF release",
+                        t0.elapsed().as_millis()
+                    );
+                }
+                let _ = self.transport.command_no_data_retry_busy(
+                    OP_EOS_AF_CANCEL,
+                    &[],
+                    3,
+                    Duration::from_millis(50),
+                );
+                std::thread::sleep(AF_CANCEL_SETTLE_WAIT);
+                for _ in 0..INTER_RELEASE_DRAIN_POLLS {
+                    self.poll_transfer_requests_logged(
+                        &mut pending_requests,
+                        debug,
+                        &t0,
+                        "af-cancel",
+                    )?;
+                }
+                if pending_requests.is_empty() {
+                    if let Err(err) = self.trigger_shutter(
+                        REMOTE_RELEASE_NON_AF,
+                        &mut pending_requests,
+                        debug,
+                        &t0,
+                    ) {
+                        if err.is_disconnect() {
+                            return Err(err);
+                        }
+                        if debug {
+                            eprintln!(
+                                "[cam +{}ms] non-AF fallback release error (ignored): {err}",
+                                t0.elapsed().as_millis()
+                            );
+                        }
                     }
                 }
+                self.poll_for_jpeg_transfer(
+                    &mut pending_requests,
+                    &mut saw_non_jpeg,
+                    FALLBACK_TRANSFER_POLLS,
+                    debug,
+                    &t0,
+                )?
+            } else {
+                primary_req
             }
-            jpeg_request = self.poll_for_jpeg_transfer(
-                &mut pending_requests,
-                &mut saw_non_jpeg,
-                FALLBACK_TRANSFER_POLLS,
-                debug,
-                &t0,
-            )?;
-        }
+        };
 
         let req = jpeg_request.ok_or_else(|| {
             if saw_non_jpeg {
@@ -918,6 +947,10 @@ impl CameraBackend for Camera {
 
     fn capture_bytes(&self) -> Result<CapturedImage, CameraError> {
         Camera::capture_bytes(self)
+    }
+
+    fn capture_bytes_with_options(&self, skip_af: bool) -> Result<CapturedImage, CameraError> {
+        Camera::capture_bytes_with_options(self, skip_af)
     }
 
     fn capture_to(&self, path: &Path) -> Result<CaptureResult, CameraError> {

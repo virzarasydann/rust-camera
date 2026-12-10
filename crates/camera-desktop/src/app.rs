@@ -23,7 +23,7 @@ use crate::theme::{apply_theme, Palette, ThemeMode};
 pub const DEFAULT_BRIDGE_PORT: u16 = 4001;
 pub const DEFAULT_BRIDGE_URL: &str = "http://127.0.0.1:4001";
 pub const WEBSITE_URL: &str = "https://prithalize.my.id";
-pub const DEFAULT_MIRROR_SETTLE: Duration = Duration::from_millis(900);
+pub const DEFAULT_MIRROR_SETTLE: Duration = Duration::from_millis(200);
 
 const COPIED_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
 const STACK_BREAKPOINT_WIDTH: f32 = 760.0;
@@ -249,6 +249,7 @@ impl BridgeRuntime {
         factory: CameraFactory,
         captures_dir: PathBuf,
         save_to_disk: bool,
+        instant_shutter: bool,
         mirror_settle: Duration,
         repaint: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
@@ -260,6 +261,7 @@ impl BridgeRuntime {
             mirror_settle,
         ));
         coordinator.set_save_to_disk(save_to_disk);
+        coordinator.set_instant_shutter(instant_shutter);
         let server = match start_embedded_listener(listener, Arc::clone(&coordinator)) {
             Ok(handle) => handle,
             Err(err) => {
@@ -326,6 +328,10 @@ impl BridgeRuntime {
 
     pub fn set_save_to_disk(&self, enabled: bool) {
         self.coordinator.set_save_to_disk(enabled);
+    }
+
+    pub fn set_instant_shutter(&self, enabled: bool) {
+        self.coordinator.set_instant_shutter(enabled);
     }
 
     pub fn shutdown(mut self) {
@@ -418,6 +424,7 @@ pub struct DesktopApp {
     launcher_error: Option<String>,
     captures_dir: PathBuf,
     save_to_disk: bool,
+    instant_shutter: bool,
     settings_path: Option<PathBuf>,
     folder_input: String,
     settings_feedback: Option<Result<String, String>>,
@@ -429,13 +436,14 @@ pub struct DesktopApp {
 impl DesktopApp {
     #[cfg(test)]
     fn new_stopped(theme: ThemeMode, captures_dir: PathBuf) -> Self {
-        Self::new_with_config(theme, captures_dir, true, None)
+        Self::new_with_config(theme, captures_dir, true, false, None)
     }
 
     fn new_with_config(
         theme: ThemeMode,
         captures_dir: PathBuf,
         save_to_disk: bool,
+        instant_shutter: bool,
         settings_path: Option<PathBuf>,
     ) -> Self {
         let folder_input = captures_dir.display().to_string();
@@ -457,6 +465,7 @@ impl DesktopApp {
             launcher_error: None,
             captures_dir,
             save_to_disk,
+            instant_shutter,
             settings_path,
             folder_input,
             settings_feedback: None,
@@ -475,7 +484,13 @@ impl DesktopApp {
             .map(load_settings_from)
             .unwrap_or_default();
         let captures_dir = saved.captures_dir.unwrap_or_else(default_captures_dir);
-        Self::new_with_config(theme, captures_dir, saved.save_to_disk, config_path)
+        Self::new_with_config(
+            theme,
+            captures_dir,
+            saved.save_to_disk,
+            saved.instant_shutter,
+            config_path,
+        )
     }
 
     fn persist_settings(&self) -> Result<(), String> {
@@ -483,6 +498,7 @@ impl DesktopApp {
             let settings = AppSettings {
                 captures_dir: Some(self.captures_dir.clone()),
                 save_to_disk: self.save_to_disk,
+                instant_shutter: self.instant_shutter,
             };
             save_settings_to(cfg_path, &settings)?;
         }
@@ -517,6 +533,20 @@ impl DesktopApp {
             )
         } else {
             "Saved. Photos will stream from RAM only without saving to any folder.".to_string()
+        }));
+        Ok(())
+    }
+
+    fn apply_instant_shutter(&mut self, instant_shutter: bool) -> Result<(), String> {
+        self.instant_shutter = instant_shutter;
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.set_instant_shutter(instant_shutter);
+        }
+        self.persist_settings()?;
+        self.settings_feedback = Some(Ok(if instant_shutter {
+            "Saved. Instant shutter enabled: captures skip AF lock wait (best for MF).".to_string()
+        } else {
+            "Saved. Standard autofocus shutter enabled.".to_string()
         }));
         Ok(())
     }
@@ -600,6 +630,7 @@ impl DesktopApp {
             default_camera_factory(),
             self.captures_dir.clone(),
             self.save_to_disk,
+            self.instant_shutter,
             DEFAULT_MIRROR_SETTLE,
             repaint,
         ) {
@@ -1088,22 +1119,29 @@ impl DesktopApp {
             }
 
             ui.add_space(6.0);
+            let shutter_suffix = if self.instant_shutter {
+                " | Instant shutter"
+            } else {
+                ""
+            };
             if self.save_to_disk {
                 let active_folder = self.captures_dir.display().to_string();
+                let summary = format!("Save folder: {active_folder}{shutter_suffix}");
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!("Save folder: {active_folder}"))
+                        egui::RichText::new(&summary)
                             .size(11.0)
                             .monospace()
                             .color(palette.muted),
                     )
                     .truncate(),
                 )
-                .on_hover_text(&active_folder);
+                .on_hover_text(&summary);
             } else {
+                let summary = format!("Storage: RAM only{shutter_suffix}");
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new("Storage: RAM only (not saved to folder)")
+                        egui::RichText::new(&summary)
                             .size(11.0)
                             .monospace()
                             .color(palette.muted),
@@ -1459,6 +1497,29 @@ impl DesktopApp {
                 ui.label(
                     egui::RichText::new(
                         "Recommended for web-photobooth: skips writing files to disk to keep this device responsive.",
+                    )
+                    .size(11.5)
+                    .color(palette.muted),
+                );
+
+                ui.add_space(8.0);
+                let mut instant = self.instant_shutter;
+                let instant_cb = ui.checkbox(
+                    &mut instant,
+                    egui::RichText::new("Instant shutter (skip AF for MF / fixed booth)")
+                        .size(13.0)
+                        .strong()
+                        .color(palette.ink),
+                );
+                if instant_cb.changed() {
+                    if let Err(err) = self.apply_instant_shutter(instant) {
+                        self.settings_feedback = Some(Err(sanitize_no_em_dash(&err)));
+                    }
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Fires immediately without the 4 s autofocus fallback wait. Recommended when lens is on MF.",
                     )
                     .size(11.5)
                     .color(palette.muted),
@@ -2336,6 +2397,7 @@ mod tests {
             factory,
             dir.path.clone(),
             true,
+            false,
             Duration::from_millis(5),
             Arc::new(|| {}),
         )
@@ -2406,6 +2468,7 @@ mod tests {
             fail_factory,
             dir.path.clone(),
             true,
+            false,
             Duration::from_millis(5),
             Arc::new(|| {}),
         ) {
@@ -2499,6 +2562,7 @@ mod tests {
             factory,
             dir.path.clone(),
             true,
+            false,
             Duration::from_millis(5),
             Arc::new(|| {}),
         )
@@ -2562,6 +2626,7 @@ mod tests {
             factory2,
             dir.path.clone(),
             true,
+            false,
             Duration::from_millis(5),
             Arc::new(|| {}),
         )
@@ -2717,6 +2782,7 @@ mod tests {
             factory,
             dir_initial.path.clone(),
             true,
+            false,
             Duration::from_millis(0),
             Arc::new(|| {}),
         )
@@ -2726,6 +2792,7 @@ mod tests {
             ThemeMode::Light,
             dir_initial.path.clone(),
             true,
+            false,
             Some(cfg_path.clone()),
         );
         app.runtime = Some(runtime);
@@ -2743,13 +2810,20 @@ mod tests {
         let loaded = load_settings_from(&cfg_path);
         assert_eq!(loaded.captures_dir, Some(dir_custom.path.clone()));
         assert!(loaded.save_to_disk);
+        assert!(!loaded.instant_shutter);
 
         app.apply_save_to_disk(false)
             .expect("disabling save_to_disk persists and updates live bridge");
         assert!(!app.save_to_disk);
         assert!(!app.runtime.as_ref().unwrap().coordinator().save_to_disk());
+
+        app.apply_instant_shutter(true)
+            .expect("enabling instant_shutter persists and updates live bridge");
+        assert!(app.instant_shutter);
+        assert!(app.runtime.as_ref().unwrap().coordinator().instant_shutter());
         let loaded_ram = load_settings_from(&cfg_path);
         assert!(!loaded_ram.save_to_disk);
+        assert!(loaded_ram.instant_shutter);
         assert_eq!(loaded_ram.captures_dir, Some(dir_custom.path.clone()));
 
         let ram_shot = app
@@ -2788,6 +2862,7 @@ mod tests {
         for required in [
             "Settings",
             "Do not save photos to folder (RAM only for web)",
+            "Instant shutter (skip AF for MF / fixed booth)",
             "Saved Photo Folder",
             "Browse...",
             "Save Folder",

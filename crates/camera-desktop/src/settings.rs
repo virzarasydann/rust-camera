@@ -15,6 +15,8 @@ pub struct AppSettings {
     pub captures_dir: Option<PathBuf>,
     #[serde(default = "default_save_to_disk")]
     pub save_to_disk: bool,
+    #[serde(default)]
+    pub instant_shutter: bool,
 }
 
 impl Default for AppSettings {
@@ -22,6 +24,7 @@ impl Default for AppSettings {
         Self {
             captures_dir: None,
             save_to_disk: true,
+            instant_shutter: false,
         }
     }
 }
@@ -213,6 +216,7 @@ mod tests {
         let saved = AppSettings {
             captures_dir: Some(chosen.clone()),
             save_to_disk: false,
+            instant_shutter: true,
         };
         save_settings_to(&cfg, &saved).expect("save succeeds");
         assert_eq!(load_settings_from(&cfg), saved);
@@ -223,6 +227,7 @@ mod tests {
             AppSettings {
                 captures_dir: Some(chosen),
                 save_to_disk: true,
+                instant_shutter: false,
             }
         );
 

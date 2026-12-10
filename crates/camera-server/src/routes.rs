@@ -190,6 +190,7 @@ async fn get_status(State(state): State<Arc<RouterState>>) -> (StatusCode, Json<
             "mode": status.mode,
             "bridge_url": state.bridge_url,
             "save_to_disk": state.coordinator.save_to_disk(),
+            "instant_shutter": state.coordinator.instant_shutter(),
             "error": status.error,
         })),
     )
@@ -1106,6 +1107,7 @@ mod tests {
             Duration::from_millis(10),
         ));
         coord.set_save_to_disk(false);
+        coord.set_instant_shutter(true);
 
         let (addr, server_task) = spawn_router(router(Arc::clone(&coord))).await;
 
@@ -1117,6 +1119,7 @@ mod tests {
         assert_eq!(status_res.status, 200);
         let status_json: Value = serde_json::from_slice(&status_res.body).unwrap();
         assert_eq!(status_json["save_to_disk"], false);
+        assert_eq!(status_json["instant_shutter"], true);
 
         let jpg_res = send_http(
             addr,

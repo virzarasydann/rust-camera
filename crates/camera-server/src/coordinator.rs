@@ -252,6 +252,7 @@ fn request_wake(cmd_tx: &Mutex<mpsc::SyncSender<Cmd>>, wake_pending: &AtomicBool
 pub struct CameraCoordinator {
     captures_dir: Arc<RwLock<PathBuf>>,
     save_to_disk: Arc<AtomicBool>,
+    instant_shutter: Arc<AtomicBool>,
     capturing: Arc<AtomicBool>,
     live_subscribers: Arc<AtomicUsize>,
     shutdown_requested: Arc<AtomicBool>,
@@ -286,12 +287,14 @@ impl CameraCoordinator {
         let wake_pending = Arc::new(AtomicBool::new(false));
         let captures_dir = Arc::new(RwLock::new(captures_dir));
         let save_to_disk = Arc::new(AtomicBool::new(true));
+        let instant_shutter = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::sync_channel(CMD_CHANNEL_CAPACITY);
 
         let worker_state = WorkerState {
             factory,
             captures_dir: Arc::clone(&captures_dir),
             save_to_disk: Arc::clone(&save_to_disk),
+            instant_shutter: Arc::clone(&instant_shutter),
             mirror_settle,
             live_subscribers: Arc::clone(&live_subscribers),
             shutdown_requested: Arc::clone(&shutdown_requested),
@@ -316,6 +319,7 @@ impl CameraCoordinator {
         Self {
             captures_dir,
             save_to_disk,
+            instant_shutter,
             capturing,
             live_subscribers,
             shutdown_requested,
@@ -355,6 +359,17 @@ impl CameraCoordinator {
     /// Safe to call while the bridge and Live View are running.
     pub fn set_save_to_disk(&self, enabled: bool) {
         self.save_to_disk.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Whether captures skip AF lock and fire immediately with non-AF release (`param2 = 1`).
+    pub fn instant_shutter(&self) -> bool {
+        self.instant_shutter.load(Ordering::SeqCst)
+    }
+
+    /// Toggle instant non-AF shutter release for future captures.
+    /// Safe to call while the bridge and Live View are running.
+    pub fn set_instant_shutter(&self, enabled: bool) {
+        self.instant_shutter.store(enabled, Ordering::SeqCst);
     }
 
     /// Cheap lock-free read of the latest published [`CoordinatorStatus`].
@@ -508,6 +523,7 @@ struct WorkerState {
     factory: CameraFactory,
     captures_dir: Arc<RwLock<PathBuf>>,
     save_to_disk: Arc<AtomicBool>,
+    instant_shutter: Arc<AtomicBool>,
     mirror_settle: Duration,
     live_subscribers: Arc<AtomicUsize>,
     shutdown_requested: Arc<AtomicBool>,
@@ -757,6 +773,7 @@ impl WorkerState {
         let filename = format!("capture-{millis}-{:04}.jpg", self.capture_seq);
         let id = filename.strip_suffix(".jpg").unwrap_or(&filename).to_string();
 
+        let skip_af = self.instant_shutter.load(Ordering::SeqCst);
         let result = retry_after_reconnect_ctx(
             self,
             |w| {
@@ -764,7 +781,7 @@ impl WorkerState {
                 let capturing_status = w.current_status(CameraMode::Capturing);
                 w.publish_status(capturing_status);
                 let cam = w.camera.as_ref().ok_or(CameraError::NotFound)?;
-                cam.capture_bytes()
+                cam.capture_bytes_with_options(skip_af)
             },
             |w| w.reopen_camera(),
         );
@@ -1224,11 +1241,18 @@ mod tests {
         }
 
         fn capture_bytes(&self) -> Result<CapturedImage, CameraError> {
-            self.cfg
-                .log
-                .lock()
-                .unwrap()
-                .push(("capture_to", Instant::now()));
+            self.capture_bytes_with_options(false)
+        }
+
+        fn capture_bytes_with_options(&self, skip_af: bool) -> Result<CapturedImage, CameraError> {
+            self.cfg.log.lock().unwrap().push((
+                if skip_af {
+                    "capture_instant"
+                } else {
+                    "capture_to"
+                },
+                Instant::now(),
+            ));
             self.cfg.capture_calls.fetch_add(1, Ordering::SeqCst);
             if let Some((entered, gate)) = &self.cfg.capture_gate {
                 entered.notify_one();
@@ -2246,8 +2270,14 @@ mod tests {
     fn set_captures_dir_redirects_subsequent_captures_live() {
         let dir_a = TempDir::new("captures-dir-a");
         let dir_b = TempDir::new("captures-dir-b");
-        let factory: CameraFactory =
-            Arc::new(|| Ok(Box::new(FakeBackend::new(FakeBackendConfig::default()))));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log_for_factory = Arc::clone(&log);
+        let factory: CameraFactory = Arc::new(move || {
+            Ok(Box::new(FakeBackend::new(FakeBackendConfig {
+                log: Arc::clone(&log_for_factory),
+                ..Default::default()
+            })))
+        });
         let coord = CameraCoordinator::start(factory, dir_a.path.clone(), Duration::from_millis(0));
 
         let shot1 = coord.capture_blocking().expect("first capture succeeds");
@@ -2285,6 +2315,20 @@ mod tests {
         let shot4_path = shot4.path.as_ref().expect("shot4 saved path");
         assert!(shot4_path.is_file());
         assert_eq!(shot4_path.parent(), Some(unused_sub.as_path()));
+
+        assert!(!coord.instant_shutter());
+        coord.set_instant_shutter(true);
+        assert!(coord.instant_shutter());
+        let _shot5 = coord
+            .capture_blocking()
+            .expect("instant shutter capture succeeds");
+        {
+            let events = log.lock().unwrap();
+            assert!(
+                events.iter().any(|(op, _)| *op == "capture_instant"),
+                "expected skip_af=true to reach backend: {events:?}"
+            );
+        }
 
         coord.shutdown();
     }
