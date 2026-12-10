@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use camera_core::{Camera, CameraBackend, CameraError, CaptureResult};
+use camera_core::{Camera, CameraBackend, CameraError, CapturedImage};
 use serde::Serialize;
 use tokio::sync::{oneshot, watch};
 
@@ -175,12 +175,13 @@ impl Drop for LiveSubscription {
     }
 }
 
-/// Metadata for a captured still photo written under `captures_dir`.
+/// Metadata and JPEG payload for a captured still photo (optionally written to disk).
 #[derive(Debug, Clone)]
 pub struct StoredCapture {
     pub id: String,
     pub filename: String,
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
+    pub jpeg: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub bytes: u64,
@@ -250,6 +251,7 @@ fn request_wake(cmd_tx: &Mutex<mpsc::SyncSender<Cmd>>, wake_pending: &AtomicBool
 /// Owns a single background camera worker thread shared by the HTTP bridge and desktop UI.
 pub struct CameraCoordinator {
     captures_dir: Arc<RwLock<PathBuf>>,
+    save_to_disk: Arc<AtomicBool>,
     capturing: Arc<AtomicBool>,
     live_subscribers: Arc<AtomicUsize>,
     shutdown_requested: Arc<AtomicBool>,
@@ -283,11 +285,13 @@ impl CameraCoordinator {
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let wake_pending = Arc::new(AtomicBool::new(false));
         let captures_dir = Arc::new(RwLock::new(captures_dir));
+        let save_to_disk = Arc::new(AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = mpsc::sync_channel(CMD_CHANNEL_CAPACITY);
 
         let worker_state = WorkerState {
             factory,
             captures_dir: Arc::clone(&captures_dir),
+            save_to_disk: Arc::clone(&save_to_disk),
             mirror_settle,
             live_subscribers: Arc::clone(&live_subscribers),
             shutdown_requested: Arc::clone(&shutdown_requested),
@@ -311,6 +315,7 @@ impl CameraCoordinator {
 
         Self {
             captures_dir,
+            save_to_disk,
             capturing,
             live_subscribers,
             shutdown_requested,
@@ -339,6 +344,17 @@ impl CameraCoordinator {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = dir;
+    }
+
+    /// Whether captured photos are written to `captures_dir` (`false` = RAM-only).
+    pub fn save_to_disk(&self) -> bool {
+        self.save_to_disk.load(Ordering::SeqCst)
+    }
+
+    /// Toggle whether future captures are written to `captures_dir` or kept in memory only.
+    /// Safe to call while the bridge and Live View are running.
+    pub fn set_save_to_disk(&self, enabled: bool) {
+        self.save_to_disk.store(enabled, Ordering::SeqCst);
     }
 
     /// Cheap lock-free read of the latest published [`CoordinatorStatus`].
@@ -491,6 +507,7 @@ impl Drop for CameraCoordinator {
 struct WorkerState {
     factory: CameraFactory,
     captures_dir: Arc<RwLock<PathBuf>>,
+    save_to_disk: Arc<AtomicBool>,
     mirror_settle: Duration,
     live_subscribers: Arc<AtomicUsize>,
     shutdown_requested: Arc<AtomicBool>,
@@ -706,13 +723,19 @@ impl WorkerState {
     }
 
     fn handle_capture(&mut self) -> Result<StoredCapture, CaptureError> {
-        let captures_dir = self.current_captures_dir();
-        if let Err(err) = fs::create_dir_all(&captures_dir) {
-            return Err(CaptureError::Camera(CameraError::Protocol(format!(
-                "failed to create captures directory {}: {err}",
-                captures_dir.display()
-            ))));
-        }
+        let save_to_disk = self.save_to_disk.load(Ordering::SeqCst);
+        let captures_dir = if save_to_disk {
+            let dir = self.current_captures_dir();
+            if let Err(err) = fs::create_dir_all(&dir) {
+                return Err(CaptureError::Camera(CameraError::Protocol(format!(
+                    "failed to create captures directory {}: {err}",
+                    dir.display()
+                ))));
+            }
+            Some(dir)
+        } else {
+            None
+        };
         if self.camera.is_some() {
             let status = self.current_status(CameraMode::Capturing);
             self.publish_status(status);
@@ -733,7 +756,6 @@ impl WorkerState {
         self.capture_seq += 1;
         let filename = format!("capture-{millis}-{:04}.jpg", self.capture_seq);
         let id = filename.strip_suffix(".jpg").unwrap_or(&filename).to_string();
-        let path = captures_dir.join(&filename);
 
         let result = retry_after_reconnect_ctx(
             self,
@@ -742,27 +764,45 @@ impl WorkerState {
                 let capturing_status = w.current_status(CameraMode::Capturing);
                 w.publish_status(capturing_status);
                 let cam = w.camera.as_ref().ok_or(CameraError::NotFound)?;
-                cam.capture_to(&path)
+                cam.capture_bytes()
             },
             |w| w.reopen_camera(),
         );
 
         match result {
-            Ok(CaptureResult {
-                path: stored_path,
+            Ok(CapturedImage {
+                data,
                 width,
                 height,
-                bytes,
             }) => {
+                let stored_path = if let Some(dir) = captures_dir {
+                    let path = dir.join(&filename);
+                    if let Err(err) = fs::write(&path, &data) {
+                        let cam_err = CameraError::Protocol(format!(
+                            "failed to write capture to {}: {err}",
+                            path.display()
+                        ));
+                        self.record_error(&cam_err);
+                        let status = self.current_status(CameraMode::Idle);
+                        self.publish_status(status);
+                        return Err(CaptureError::Camera(cam_err));
+                    }
+                    prune_captures(&dir, MAX_RETAINED_CAPTURES);
+                    Some(path)
+                } else {
+                    None
+                };
+
+                let bytes = data.len() as u64;
                 self.disconnected_kind = CameraConnection::NotConnected;
                 self.last_error = None;
-                prune_captures(&captures_dir, MAX_RETAINED_CAPTURES);
                 let status = self.current_status(CameraMode::Idle);
                 self.publish_status(status);
                 Ok(StoredCapture {
                     id,
                     filename,
                     path: stored_path,
+                    jpeg: Arc::new(data),
                     width,
                     height,
                     bytes,
@@ -1062,7 +1102,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camera_core::CaptureResult;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
@@ -1184,7 +1223,7 @@ mod tests {
             (self.cfg.live_fn)(n)
         }
 
-        fn capture_to(&self, path: &Path) -> Result<CaptureResult, CameraError> {
+        fn capture_bytes(&self) -> Result<CapturedImage, CameraError> {
             self.cfg
                 .log
                 .lock()
@@ -1200,12 +1239,10 @@ mod tests {
                 }
             }
             let bytes = minimal_jpeg(0xCA);
-            std::fs::write(path, &bytes).unwrap();
-            Ok(CaptureResult {
-                path: path.to_path_buf(),
+            Ok(CapturedImage {
+                data: bytes,
                 width: 1600,
                 height: 1200,
-                bytes: bytes.len() as u64,
             })
         }
     }
@@ -1262,15 +1299,17 @@ mod tests {
         assert_eq!(&f2.jpeg[..2], &[0xFF, 0xD8]);
 
         let stored = coord.capture().await.expect("capture should succeed");
-        assert!(stored.path.exists());
+        let stored_path = stored.path.as_ref().expect("saved capture has path");
+        assert!(stored_path.exists());
         assert!(stored.filename.starts_with("capture-"));
         assert!(stored.filename.ends_with(".jpg"));
         assert_eq!(stored.width, 1600);
         assert_eq!(stored.height, 1200);
-        let disk = std::fs::read(&stored.path).unwrap();
+        let disk = std::fs::read(stored_path).unwrap();
         assert_eq!(&disk[..2], &[0xFF, 0xD8]);
         assert_eq!(&disk[disk.len() - 2..], &[0xFF, 0xD9]);
         assert_eq!(stored.bytes, disk.len() as u64);
+        assert_eq!(stored.jpeg.as_slice(), disk.as_slice());
 
         let after1 = next_frame_after(sub1.receiver(), f1.seq).await;
         let after2 = next_frame_after(sub2.receiver(), f2.seq).await;
@@ -1677,7 +1716,7 @@ mod tests {
         let stored = coord
             .capture_blocking()
             .expect("capture_blocking should succeed");
-        assert!(stored.path.exists());
+        assert!(stored.path.as_ref().expect("saved path").exists());
         assert_eq!(stored.width, 1600);
         assert_eq!(stored.height, 1200);
         coord.shutdown();
@@ -1925,7 +1964,7 @@ mod tests {
         }
 
         let stored = cap_task.await.unwrap().expect("capture should succeed");
-        assert!(stored.path.exists());
+        assert!(stored.path.as_ref().expect("saved path").exists());
 
         let mut sub2 = coord.subscribe_live();
         assert!(
@@ -2212,15 +2251,40 @@ mod tests {
         let coord = CameraCoordinator::start(factory, dir_a.path.clone(), Duration::from_millis(0));
 
         let shot1 = coord.capture_blocking().expect("first capture succeeds");
-        assert_eq!(shot1.path.parent(), Some(dir_a.path.as_path()));
-        assert!(shot1.path.is_file());
+        let shot1_path = shot1.path.as_ref().expect("shot1 saved path");
+        assert_eq!(shot1_path.parent(), Some(dir_a.path.as_path()));
+        assert!(shot1_path.is_file());
 
         coord.set_captures_dir(dir_b.path.clone());
         assert_eq!(coord.captures_dir(), dir_b.path);
 
         let shot2 = coord.capture_blocking().expect("second capture succeeds");
-        assert_eq!(shot2.path.parent(), Some(dir_b.path.as_path()));
-        assert!(shot2.path.is_file());
+        let shot2_path = shot2.path.as_ref().expect("shot2 saved path");
+        assert_eq!(shot2_path.parent(), Some(dir_b.path.as_path()));
+        assert!(shot2_path.is_file());
+
+        coord.set_save_to_disk(false);
+        assert!(!coord.save_to_disk());
+        let dir_c = TempDir::new("ram-only-unused");
+        let unused_sub = dir_c.path.join("never-created");
+        coord.set_captures_dir(unused_sub.clone());
+
+        let shot3 = coord
+            .capture_blocking()
+            .expect("ram-only capture succeeds without creating folder");
+        assert!(shot3.path.is_none());
+        assert!(!unused_sub.exists(), "ram-only mode must not create folder");
+        assert_eq!(&shot3.jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(shot3.bytes, shot3.jpeg.len() as u64);
+
+        coord.set_save_to_disk(true);
+        assert!(coord.save_to_disk());
+        let shot4 = coord
+            .capture_blocking()
+            .expect("capture after re-enabling disk save succeeds");
+        let shot4_path = shot4.path.as_ref().expect("shot4 saved path");
+        assert!(shot4_path.is_file());
+        assert_eq!(shot4_path.parent(), Some(unused_sub.as_path()));
 
         coord.shutdown();
     }

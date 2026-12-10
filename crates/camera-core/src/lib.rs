@@ -14,7 +14,7 @@ pub mod transport;
 pub mod usb;
 pub mod wpd;
 
-pub use camera::{Camera, CameraBackend, CaptureResult};
+pub use camera::{Camera, CameraBackend, CaptureResult, CapturedImage};
 pub use error::CameraError;
 pub use ptp::DeviceInfo;
 pub use usb::CANON_VENDOR_ID;

@@ -5,10 +5,25 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+fn default_save_to_disk() -> bool {
+    true
+}
+
 /// Persisted desktop operator preferences stored as JSON in the user config directory.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub captures_dir: Option<PathBuf>,
+    #[serde(default = "default_save_to_disk")]
+    pub save_to_disk: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            captures_dir: None,
+            save_to_disk: true,
+        }
+    }
 }
 
 /// Documentation entry displayed in the Bridge API Endpoints info dialog.
@@ -197,9 +212,19 @@ mod tests {
         let chosen = dir.path.join("my-booth-photos");
         let saved = AppSettings {
             captures_dir: Some(chosen.clone()),
+            save_to_disk: false,
         };
         save_settings_to(&cfg, &saved).expect("save succeeds");
         assert_eq!(load_settings_from(&cfg), saved);
+
+        fs::write(&cfg, format!(r#"{{"captures_dir": {:?}}}"#, chosen.display().to_string())).unwrap();
+        assert_eq!(
+            load_settings_from(&cfg),
+            AppSettings {
+                captures_dir: Some(chosen),
+                save_to_disk: true,
+            }
+        );
 
         fs::write(&cfg, "{not valid json").unwrap();
         assert_eq!(load_settings_from(&cfg), AppSettings::default());

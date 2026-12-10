@@ -46,6 +46,14 @@ pub struct CaptureResult {
     pub bytes: u64,
 }
 
+/// Result of an in-memory still capture (`capture_bytes`) without disk I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedImage {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Abstract camera operations used by the server coordinator and desktop UI
 /// so they can be tested with deterministic fakes without Canon USB hardware.
 pub trait CameraBackend: Send {
@@ -59,8 +67,24 @@ pub trait CameraBackend: Send {
     fn stop_live_view(&self);
     /// Fetch a single Live View JPEG frame.
     fn live_view_frame(&self) -> Result<Vec<u8>, CameraError>;
+    /// Capture a still photo and return the validated JPEG bytes in memory.
+    fn capture_bytes(&self) -> Result<CapturedImage, CameraError>;
     /// Capture a still photo and write the JPEG to `path`.
-    fn capture_to(&self, path: &Path) -> Result<CaptureResult, CameraError>;
+    fn capture_to(&self, path: &Path) -> Result<CaptureResult, CameraError> {
+        let image = self.capture_bytes()?;
+        std::fs::write(path, &image.data).map_err(|err| {
+            CameraError::Protocol(format!(
+                "failed to write capture to {}: {err}",
+                path.display()
+            ))
+        })?;
+        Ok(CaptureResult {
+            path: path.to_path_buf(),
+            width: image.width,
+            height: image.height,
+            bytes: image.data.len() as u64,
+        })
+    }
 }
 
 /// How long to wait, in total, for the `0xC186` (`RequestObjectTransfer`)
@@ -397,6 +421,24 @@ impl Camera {
     ///    `EOS_AfCancel (0x9160)` and restores `0xD11C = 2` (SD card), even
     ///    when an error occurs mid-capture.
     pub fn capture_to(&self, path: &Path) -> Result<CaptureResult, CameraError> {
+        let image = self.capture_bytes()?;
+        std::fs::write(path, &image.data).map_err(|err| {
+            CameraError::Protocol(format!(
+                "failed to write capture to {}: {err}",
+                path.display()
+            ))
+        })?;
+        Ok(CaptureResult {
+            path: path.to_path_buf(),
+            width: image.width,
+            height: image.height,
+            bytes: image.data.len() as u64,
+        })
+    }
+
+    /// Capture one still to camera SDRAM (`0xD11C = 4`) and return validated
+    /// JPEG bytes in memory without touching local disk.
+    pub fn capture_bytes(&self) -> Result<CapturedImage, CameraError> {
         let debug = std::env::var_os("CAMERA_DEBUG").is_some();
         let t0 = std::time::Instant::now();
         // Stop Live View if a previous preview/stream left it active on
@@ -630,17 +672,10 @@ impl Camera {
         self.drain_and_cancel_trailing_transfers();
 
         let (width, height) = validate_jpeg_download(&data, req.compressed_size)?;
-        std::fs::write(path, &data).map_err(|err| {
-            CameraError::Protocol(format!(
-                "failed to write capture to {}: {err}",
-                path.display()
-            ))
-        })?;
-        Ok(CaptureResult {
-            path: path.to_path_buf(),
+        Ok(CapturedImage {
+            data,
             width,
             height,
-            bytes: data.len() as u64,
         })
     }
 
@@ -879,6 +914,10 @@ impl CameraBackend for Camera {
 
     fn live_view_frame(&self) -> Result<Vec<u8>, CameraError> {
         Camera::live_view_frame(self)
+    }
+
+    fn capture_bytes(&self) -> Result<CapturedImage, CameraError> {
+        Camera::capture_bytes(self)
     }
 
     fn capture_to(&self, path: &Path) -> Result<CaptureResult, CameraError> {

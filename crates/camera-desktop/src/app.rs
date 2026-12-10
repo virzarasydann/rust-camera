@@ -248,6 +248,7 @@ impl BridgeRuntime {
         addr: SocketAddr,
         factory: CameraFactory,
         captures_dir: PathBuf,
+        save_to_disk: bool,
         mirror_settle: Duration,
         repaint: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
@@ -258,6 +259,7 @@ impl BridgeRuntime {
             captures_dir,
             mirror_settle,
         ));
+        coordinator.set_save_to_disk(save_to_disk);
         let server = match start_embedded_listener(listener, Arc::clone(&coordinator)) {
             Ok(handle) => handle,
             Err(err) => {
@@ -322,6 +324,10 @@ impl BridgeRuntime {
         self.coordinator.set_captures_dir(dir);
     }
 
+    pub fn set_save_to_disk(&self, enabled: bool) {
+        self.coordinator.set_save_to_disk(enabled);
+    }
+
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }
@@ -343,8 +349,28 @@ impl Drop for BridgeRuntime {
     }
 }
 
+struct LastCaptureInfo {
+    filename: String,
+    path: Option<PathBuf>,
+    width: u32,
+    height: u32,
+    bytes: u64,
+}
+
+impl From<&StoredCapture> for LastCaptureInfo {
+    fn from(stored: &StoredCapture) -> Self {
+        Self {
+            filename: stored.filename.clone(),
+            path: stored.path.clone(),
+            width: stored.width,
+            height: stored.height,
+            bytes: stored.bytes,
+        }
+    }
+}
+
 struct CompletedCapture {
-    stored: StoredCapture,
+    info: LastCaptureInfo,
     thumbnail: Option<DecodedFrame>,
 }
 
@@ -381,7 +407,7 @@ pub struct DesktopApp {
     capture_in_flight: bool,
     capture_generation: u64,
     capture_rx: Option<Receiver<CaptureCompletion>>,
-    last_capture: Option<StoredCapture>,
+    last_capture: Option<LastCaptureInfo>,
     capture_thumb_texture: Option<egui::TextureHandle>,
     capture_error: Option<String>,
     live_texture: Option<egui::TextureHandle>,
@@ -391,6 +417,7 @@ pub struct DesktopApp {
     copied_endpoint: Option<(usize, Instant)>,
     launcher_error: Option<String>,
     captures_dir: PathBuf,
+    save_to_disk: bool,
     settings_path: Option<PathBuf>,
     folder_input: String,
     settings_feedback: Option<Result<String, String>>,
@@ -402,12 +429,13 @@ pub struct DesktopApp {
 impl DesktopApp {
     #[cfg(test)]
     fn new_stopped(theme: ThemeMode, captures_dir: PathBuf) -> Self {
-        Self::new_with_config(theme, captures_dir, None)
+        Self::new_with_config(theme, captures_dir, true, None)
     }
 
     fn new_with_config(
         theme: ThemeMode,
         captures_dir: PathBuf,
+        save_to_disk: bool,
         settings_path: Option<PathBuf>,
     ) -> Self {
         let folder_input = captures_dir.display().to_string();
@@ -428,6 +456,7 @@ impl DesktopApp {
             copied_endpoint: None,
             launcher_error: None,
             captures_dir,
+            save_to_disk,
             settings_path,
             folder_input,
             settings_feedback: None,
@@ -446,7 +475,18 @@ impl DesktopApp {
             .map(load_settings_from)
             .unwrap_or_default();
         let captures_dir = saved.captures_dir.unwrap_or_else(default_captures_dir);
-        Self::new_with_config(theme, captures_dir, config_path)
+        Self::new_with_config(theme, captures_dir, saved.save_to_disk, config_path)
+    }
+
+    fn persist_settings(&self) -> Result<(), String> {
+        if let Some(cfg_path) = self.settings_path.as_deref() {
+            let settings = AppSettings {
+                captures_dir: Some(self.captures_dir.clone()),
+                save_to_disk: self.save_to_disk,
+            };
+            save_settings_to(cfg_path, &settings)?;
+        }
+        Ok(())
     }
 
     fn apply_captures_folder(&mut self, raw: &str) -> Result<(), String> {
@@ -456,16 +496,28 @@ impl DesktopApp {
         if let Some(runtime) = self.runtime.as_ref() {
             runtime.set_captures_dir(resolved.clone());
         }
-        if let Some(cfg_path) = self.settings_path.as_deref() {
-            let settings = AppSettings {
-                captures_dir: Some(resolved.clone()),
-            };
-            save_settings_to(cfg_path, &settings)?;
-        }
+        self.persist_settings()?;
         self.settings_feedback = Some(Ok(format!(
             "Saved. New photos will be stored in {}.",
             resolved.display()
         )));
+        Ok(())
+    }
+
+    fn apply_save_to_disk(&mut self, save_to_disk: bool) -> Result<(), String> {
+        self.save_to_disk = save_to_disk;
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.set_save_to_disk(save_to_disk);
+        }
+        self.persist_settings()?;
+        self.settings_feedback = Some(Ok(if save_to_disk {
+            format!(
+                "Saved. New photos will be stored in {}.",
+                self.captures_dir.display()
+            )
+        } else {
+            "Saved. Photos will stream from RAM only without saving to any folder.".to_string()
+        }));
         Ok(())
     }
 
@@ -547,6 +599,7 @@ impl DesktopApp {
             addr,
             default_camera_factory(),
             self.captures_dir.clone(),
+            self.save_to_disk,
             DEFAULT_MIRROR_SETTLE,
             repaint,
         ) {
@@ -599,11 +652,15 @@ impl DesktopApp {
             .spawn(move || {
                 let result = match coordinator.capture_blocking() {
                     Ok(stored) => {
-                        let thumbnail = std::fs::read(&stored.path).ok().and_then(|bytes| {
-                            decode_thumbnail_bytes(0, &bytes, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT)
-                                .ok()
-                        });
-                        Ok(CompletedCapture { stored, thumbnail })
+                        let thumbnail = decode_thumbnail_bytes(
+                            0,
+                            &stored.jpeg,
+                            THUMB_MAX_WIDTH,
+                            THUMB_MAX_HEIGHT,
+                        )
+                        .ok();
+                        let info = LastCaptureInfo::from(&stored);
+                        Ok(CompletedCapture { info, thumbnail })
                     }
                     Err(err) => Err(sanitize_no_em_dash(&err.to_string())),
                 };
@@ -659,7 +716,7 @@ impl DesktopApp {
         match completion.result {
             Ok(done) => {
                 self.capture_error = None;
-                self.last_capture = Some(done.stored);
+                self.last_capture = Some(done.info);
                 done.thumbnail
             }
             Err(err) => {
@@ -1031,17 +1088,32 @@ impl DesktopApp {
             }
 
             ui.add_space(6.0);
-            let active_folder = self.captures_dir.display().to_string();
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("Save folder: {active_folder}"))
-                        .size(11.0)
-                        .monospace()
-                        .color(palette.muted),
+            if self.save_to_disk {
+                let active_folder = self.captures_dir.display().to_string();
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Save folder: {active_folder}"))
+                            .size(11.0)
+                            .monospace()
+                            .color(palette.muted),
+                    )
+                    .truncate(),
                 )
-                .truncate(),
-            )
-            .on_hover_text(&active_folder);
+                .on_hover_text(&active_folder);
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("Storage: RAM only (not saved to folder)")
+                            .size(11.0)
+                            .monospace()
+                            .color(palette.muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(
+                    "Photos stream directly from RAM to web-photobooth without writing files to disk.",
+                );
+            }
 
             if let Some(cap) = self.last_capture.as_ref() {
                 ui.add_space(10.0);
@@ -1078,10 +1150,17 @@ impl DesktopApp {
                                 );
                                 let folder = cap
                                     .path
-                                    .parent()
+                                    .as_deref()
+                                    .and_then(|p| p.parent())
                                     .map(|p| p.display().to_string())
                                     .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| "captures".to_string());
+                                    .unwrap_or_else(|| {
+                                        if cap.path.is_some() {
+                                            "captures".to_string()
+                                        } else {
+                                            "RAM only (not saved)".to_string()
+                                        }
+                                    });
                                 ui.label(
                                     egui::RichText::new(folder)
                                         .size(11.0)
@@ -1349,58 +1428,95 @@ impl DesktopApp {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "Choose where captured 18MP photos are saved. Changes apply immediately, even while the bridge is running.",
+                "Choose how captured 18MP photos are handled. Changes apply immediately, even while the bridge is running.",
             )
             .size(12.5)
             .color(palette.muted),
         );
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
+        egui::Frame::new()
+            .fill(palette.canvas)
+            .stroke(egui::Stroke::new(1.0_f32, palette.border))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let mut ram_only = !self.save_to_disk;
+                let cb = ui.checkbox(
+                    &mut ram_only,
+                    egui::RichText::new("Do not save photos to folder (RAM only for web)")
+                        .size(13.0)
+                        .strong()
+                        .color(palette.ink),
+                );
+                if cb.changed() {
+                    if let Err(err) = self.apply_save_to_disk(!ram_only) {
+                        self.settings_feedback = Some(Err(sanitize_no_em_dash(&err)));
+                    }
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Recommended for web-photobooth: skips writing files to disk to keep this device responsive.",
+                    )
+                    .size(11.5)
+                    .color(palette.muted),
+                );
+            });
+
+        ui.add_space(12.0);
         ui.label(
             egui::RichText::new("Saved Photo Folder")
                 .size(13.0)
                 .strong()
-                .color(palette.ink),
+                .color(if self.save_to_disk {
+                    palette.ink
+                } else {
+                    palette.muted
+                }),
         );
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
-            let browse_w = 96.0_f32;
-            let gap = 8.0_f32;
-            let input_w = (ui.available_width() - browse_w - gap).max(160.0);
-            let edit = egui::TextEdit::singleline(&mut self.folder_input)
-                .desired_width(input_w)
-                .font(egui::TextStyle::Monospace)
-                .hint_text("Enter or browse for a folder path");
-            ui.scope(|ui| {
-                ui.visuals_mut().extreme_bg_color = palette.canvas;
-                ui.visuals_mut().override_text_color = Some(palette.ink);
-                ui.visuals_mut().widgets.inactive.bg_stroke =
-                    egui::Stroke::new(1.0_f32, palette.border);
-                ui.visuals_mut().widgets.hovered.bg_stroke =
-                    egui::Stroke::new(1.0_f32, palette.focus_stroke);
-                ui.visuals_mut().selection.stroke =
-                    egui::Stroke::new(1.5_f32, palette.focus_stroke);
-                ui.add(edit);
-            });
+        ui.add_enabled_ui(self.save_to_disk, |ui| {
+            ui.horizontal(|ui| {
+                let browse_w = 96.0_f32;
+                let gap = 8.0_f32;
+                let input_w = (ui.available_width() - browse_w - gap).max(160.0);
+                let edit = egui::TextEdit::singleline(&mut self.folder_input)
+                    .desired_width(input_w)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("Enter or browse for a folder path");
+                ui.scope(|ui| {
+                    ui.visuals_mut().extreme_bg_color = palette.canvas;
+                    ui.visuals_mut().override_text_color = Some(palette.ink);
+                    ui.visuals_mut().widgets.inactive.bg_stroke =
+                        egui::Stroke::new(1.0_f32, palette.border);
+                    ui.visuals_mut().widgets.hovered.bg_stroke =
+                        egui::Stroke::new(1.0_f32, palette.focus_stroke);
+                    ui.visuals_mut().selection.stroke =
+                        egui::Stroke::new(1.5_f32, palette.focus_stroke);
+                    ui.add(edit);
+                });
 
-            let browse_label = if self.folder_picker_in_flight {
-                "Picking..."
-            } else {
-                "Browse..."
-            };
-            if styled_button(
-                ui,
-                palette,
-                ButtonKind::Secondary,
-                !self.folder_picker_in_flight,
-                browse_label,
-                Some(egui::vec2(browse_w, 30.0)),
-            )
-            .clicked()
-            {
-                self.start_folder_picker(ctx);
-            }
+                let browse_label = if self.folder_picker_in_flight {
+                    "Picking..."
+                } else {
+                    "Browse..."
+                };
+                if styled_button(
+                    ui,
+                    palette,
+                    ButtonKind::Secondary,
+                    self.save_to_disk && !self.folder_picker_in_flight,
+                    browse_label,
+                    Some(egui::vec2(browse_w, 30.0)),
+                )
+                .clicked()
+                {
+                    self.start_folder_picker(ctx);
+                }
+            });
         });
 
         ui.add_space(12.0);
@@ -1409,7 +1525,7 @@ impl DesktopApp {
                 ui,
                 palette,
                 ButtonKind::PrimaryCta,
-                true,
+                self.save_to_disk,
                 "Save Folder",
                 Some(egui::vec2(116.0, 34.0)),
             )
@@ -1440,7 +1556,7 @@ impl DesktopApp {
                 ui,
                 palette,
                 ButtonKind::Secondary,
-                true,
+                self.save_to_disk,
                 "Reset Default",
                 Some(egui::vec2(112.0, 34.0)),
             )
@@ -1968,11 +2084,10 @@ fn paint_corner_marks(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camera_core::{CameraBackend, CameraError, CaptureResult};
+    use camera_core::{CameraBackend, CameraError, CapturedImage};
     use std::fs;
     use std::io::Cursor;
     use std::net::TcpListener;
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::thread;
 
@@ -2024,13 +2139,11 @@ mod tests {
             Ok(self.jpeg.clone())
         }
 
-        fn capture_to(&self, path: &Path) -> Result<CaptureResult, CameraError> {
-            fs::write(path, &self.jpeg).map_err(|err| CameraError::Protocol(err.to_string()))?;
-            Ok(CaptureResult {
-                path: path.to_path_buf(),
+        fn capture_bytes(&self) -> Result<CapturedImage, CameraError> {
+            Ok(CapturedImage {
+                data: self.jpeg.clone(),
                 width: 4,
                 height: 3,
-                bytes: self.jpeg.len() as u64,
             })
         }
     }
@@ -2222,6 +2335,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             factory,
             dir.path.clone(),
+            true,
             Duration::from_millis(5),
             Arc::new(|| {}),
         )
@@ -2264,7 +2378,7 @@ mod tests {
             .expect("capture_blocking succeeds through running coordinator");
         assert_eq!(captured.width, 4);
         assert_eq!(captured.height, 3);
-        assert!(captured.path.exists());
+        assert!(captured.path.as_ref().expect("saved path").exists());
 
         runtime.shutdown();
         assert!(
@@ -2291,6 +2405,7 @@ mod tests {
             occupied_addr,
             fail_factory,
             dir.path.clone(),
+            true,
             Duration::from_millis(5),
             Arc::new(|| {}),
         ) {
@@ -2356,7 +2471,7 @@ mod tests {
             Ok(self.jpeg.clone())
         }
 
-        fn capture_to(&self, _path: &Path) -> Result<CaptureResult, CameraError> {
+        fn capture_bytes(&self) -> Result<CapturedImage, CameraError> {
             self.capture_started.store(true, Ordering::SeqCst);
             thread::sleep(self.delay);
             Err(CameraError::Ptp(0x2019))
@@ -2383,6 +2498,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             factory,
             dir.path.clone(),
+            true,
             Duration::from_millis(5),
             Arc::new(|| {}),
         )
@@ -2445,6 +2561,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             factory2,
             dir.path.clone(),
+            true,
             Duration::from_millis(5),
             Arc::new(|| {}),
         )
@@ -2464,10 +2581,9 @@ mod tests {
         let stale_ok = app.apply_capture_completion(CaptureCompletion {
             generation: gen1,
             result: Ok(CompletedCapture {
-                stored: StoredCapture {
-                    id: "capture-stale".to_string(),
+                info: LastCaptureInfo {
                     filename: "capture-stale.jpg".to_string(),
-                    path: dir.path.join("capture-stale.jpg"),
+                    path: Some(dir.path.join("capture-stale.jpg")),
                     width: 4,
                     height: 3,
                     bytes: 128,
@@ -2600,6 +2716,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             factory,
             dir_initial.path.clone(),
+            true,
             Duration::from_millis(0),
             Arc::new(|| {}),
         )
@@ -2608,6 +2725,7 @@ mod tests {
         let mut app = DesktopApp::new_with_config(
             ThemeMode::Light,
             dir_initial.path.clone(),
+            true,
             Some(cfg_path.clone()),
         );
         app.runtime = Some(runtime);
@@ -2624,6 +2742,25 @@ mod tests {
         );
         let loaded = load_settings_from(&cfg_path);
         assert_eq!(loaded.captures_dir, Some(dir_custom.path.clone()));
+        assert!(loaded.save_to_disk);
+
+        app.apply_save_to_disk(false)
+            .expect("disabling save_to_disk persists and updates live bridge");
+        assert!(!app.save_to_disk);
+        assert!(!app.runtime.as_ref().unwrap().coordinator().save_to_disk());
+        let loaded_ram = load_settings_from(&cfg_path);
+        assert!(!loaded_ram.save_to_disk);
+        assert_eq!(loaded_ram.captures_dir, Some(dir_custom.path.clone()));
+
+        let ram_shot = app
+            .runtime
+            .as_ref()
+            .unwrap()
+            .coordinator()
+            .capture_blocking()
+            .expect("ram-only capture succeeds");
+        assert!(ram_shot.path.is_none());
+        assert_eq!(fs::read_dir(&dir_custom.path).unwrap().count(), 0);
 
         app.stop_bridge();
         assert!(dropped.load(Ordering::SeqCst));
@@ -2648,7 +2785,16 @@ mod tests {
         for clipped in &out_settings.shapes {
             collect_text_rects(&clipped.shape, &mut settings_texts);
         }
-        for required in ["Settings", "Saved Photo Folder", "Browse...", "Save Folder", "Open Folder", "Reset Default", "Close"] {
+        for required in [
+            "Settings",
+            "Do not save photos to folder (RAM only for web)",
+            "Saved Photo Folder",
+            "Browse...",
+            "Save Folder",
+            "Open Folder",
+            "Reset Default",
+            "Close",
+        ] {
             let rect = settings_texts
                 .iter()
                 .find(|(t, _)| t == required)

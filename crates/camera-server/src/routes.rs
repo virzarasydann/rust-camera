@@ -1,6 +1,6 @@
 //! HTTP routes for the camera bridge on port 4001.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -26,6 +26,7 @@ struct RouterState {
     coordinator: Arc<CameraCoordinator>,
     bridge_url: String,
     shutdown_rx: Option<watch::Receiver<bool>>,
+    last_ram_capture: Mutex<Option<(String, Arc<Vec<u8>>)>>,
 }
 
 fn parse_allowed_origins(raw: &str) -> Vec<String> {
@@ -188,6 +189,7 @@ async fn get_status(State(state): State<Arc<RouterState>>) -> (StatusCode, Json<
             "model": status.model,
             "mode": status.mode,
             "bridge_url": state.bridge_url,
+            "save_to_disk": state.coordinator.save_to_disk(),
             "error": status.error,
         })),
     )
@@ -259,12 +261,25 @@ async fn post_capture(State(state): State<Arc<RouterState>>) -> Response {
         Ok(stored) => {
             let base = state.bridge_url.trim_end_matches('/');
             let url = format!("{base}/captures/{}", stored.filename);
+            let saved = stored.path.is_some();
+            {
+                let mut cache = state
+                    .last_ram_capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if saved {
+                    *cache = None;
+                } else {
+                    *cache = Some((stored.filename.clone(), Arc::clone(&stored.jpeg)));
+                }
+            }
             (
                 StatusCode::OK,
                 Json(json!({
                     "id": stored.id,
                     "filename": stored.filename,
-                    "path": stored.path.display().to_string(),
+                    "path": stored.path.as_ref().map(|p| p.display().to_string()),
+                    "saved": saved,
                     "url": url,
                     "width": stored.width,
                     "height": stored.height,
@@ -283,19 +298,6 @@ async fn post_capture_jpg(State(state): State<Arc<RouterState>>) -> Response {
         Ok(stored) => stored,
         Err(err) => return capture_error_response(&err).into_response(),
     };
-    let bytes = match tokio::fs::read(&stored.path).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return error_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!(
-                    "failed to read captured image {}: {err}",
-                    stored.path.display()
-                ),
-            )
-            .into_response();
-        }
-    };
     let Ok(filename_header) = HeaderValue::from_str(&stored.filename) else {
         return error_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -303,7 +305,8 @@ async fn post_capture_jpg(State(state): State<Arc<RouterState>>) -> Response {
         )
         .into_response();
     };
-    let mut response = jpeg_response(bytes);
+    let bytes = Arc::try_unwrap(stored.jpeg).unwrap_or_else(|arc| (*arc).clone());
+    let mut response = jpeg_response(Bytes::from(bytes));
     let headers = response.headers_mut();
     headers.insert(
         HeaderName::from_static("x-image-width"),
@@ -329,6 +332,19 @@ async fn get_capture_file(
         Ok(name) => name,
         Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg).into_response(),
     };
+    let cached = {
+        let cache = state
+            .last_ram_capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .as_ref()
+            .filter(|(name, _)| name == valid_name)
+            .map(|(_, bytes)| Arc::clone(bytes))
+    };
+    if let Some(bytes) = cached {
+        return jpeg_response(Bytes::copy_from_slice(&bytes));
+    }
     let path = state.coordinator.captures_dir().join(valid_name);
     let meta = match tokio::fs::symlink_metadata(&path).await {
         Ok(meta) => meta,
@@ -384,6 +400,7 @@ pub(crate) fn router_with_shutdown(
         coordinator,
         bridge_url,
         shutdown_rx,
+        last_ram_capture: Mutex::new(None),
     });
     Router::new()
         .route("/status", get(get_status))
@@ -400,11 +417,11 @@ pub(crate) fn router_with_shutdown(
 mod tests {
     use super::*;
     use crate::coordinator::{CameraFactory, LiveFrame};
-    use camera_core::{CameraBackend, CaptureResult};
+    use camera_core::{CameraBackend, CapturedImage};
     use serde_json::Value;
     use std::io::{Read, Write};
     use std::net::SocketAddr;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
@@ -495,7 +512,7 @@ mod tests {
             Ok(minimal_jpeg((n & 0xFF) as u8))
         }
 
-        fn capture_to(&self, path: &Path) -> Result<CaptureResult, CameraError> {
+        fn capture_bytes(&self) -> Result<CapturedImage, CameraError> {
             if let Some((entered, gate)) = &self.cfg.capture_gate {
                 entered.notify_one();
                 let (lock, cv) = &**gate;
@@ -505,12 +522,10 @@ mod tests {
                 }
             }
             let bytes = minimal_jpeg(0xCA);
-            std::fs::write(path, &bytes).unwrap();
-            Ok(CaptureResult {
-                path: path.to_path_buf(),
+            Ok(CapturedImage {
+                data: bytes,
                 width: self.cfg.width,
                 height: self.cfg.height,
-                bytes: bytes.len() as u64,
             })
         }
     }
@@ -1074,6 +1089,67 @@ mod tests {
             let body: Value = serde_json::from_slice(&link_res.body).unwrap();
             assert_eq!(body["error"], "symlinks are not allowed");
         }
+
+        server_task.abort();
+        coord.shutdown();
+    }
+
+    #[tokio::test]
+    async fn memory_only_mode_serves_capture_jpg_and_json_without_writing_files() {
+        let dir = TempDir::new("ram-only-routes");
+        let unused_folder = dir.path.join("must-not-exist");
+        let factory: CameraFactory =
+            Arc::new(|| Ok(Box::new(FakeBackend::new(FakeBackendConfig::default()))));
+        let coord = Arc::new(CameraCoordinator::start(
+            factory,
+            unused_folder.clone(),
+            Duration::from_millis(10),
+        ));
+        coord.set_save_to_disk(false);
+
+        let (addr, server_task) = spawn_router(router(Arc::clone(&coord))).await;
+
+        let status_res = send_http(
+            addr,
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_res.status, 200);
+        let status_json: Value = serde_json::from_slice(&status_res.body).unwrap();
+        assert_eq!(status_json["save_to_disk"], false);
+
+        let jpg_res = send_http(
+            addr,
+            "POST /capture.jpg HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://prithalize.my.id\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(jpg_res.status, 200);
+        assert_eq!(jpg_res.header("content-type"), Some("image/jpeg"));
+        assert_eq!(jpg_res.header("x-image-width"), Some("5184"));
+        assert_eq!(jpg_res.header("x-image-height"), Some("3456"));
+        assert_eq!(&jpg_res.body[..2], &[0xFF, 0xD8]);
+        assert!(!unused_folder.exists(), "POST /capture.jpg must not create folder");
+
+        let json_res = send_http(
+            addr,
+            "POST /capture HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(json_res.status, 200);
+        let body: Value = serde_json::from_slice(&json_res.body).unwrap();
+        assert_eq!(body["saved"], false);
+        assert!(body["path"].is_null());
+        let filename = body["filename"].as_str().expect("missing filename");
+        assert!(!unused_folder.exists(), "POST /capture must not create folder");
+
+        let get_res = send_http(
+            addr,
+            &format!("GET /captures/{filename} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(get_res.status, 200);
+        assert_eq!(get_res.header("content-type"), Some("image/jpeg"));
+        assert_eq!(&get_res.body[..2], &[0xFF, 0xD8]);
 
         server_task.abort();
         coord.shutdown();
