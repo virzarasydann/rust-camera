@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use camera_core::release_macos_camera_daemons;
 use camera_server::coordinator::{
     default_camera_factory, CameraConnection, CameraCoordinator, CameraFactory, CameraMode,
     CoordinatorStatus, StoredCapture,
@@ -166,16 +167,9 @@ pub fn viewfinder_message(
             let base = clean_err.unwrap_or_else(|| {
                 "Another program or driver holds the camera.".to_string()
             });
-            let detail = if base.contains("EOS Utility") || base.contains("Zadig") {
-                base
-            } else {
-                format!(
-                    "{base} Close Canon EOS Utility, Windows Photos, or other camera apps and retry. Windows uses native WPD plug-and-play (no Zadig required unless using WinUSB fallback)."
-                )
-            };
             ViewfinderCopy {
                 headline: "Camera busy or claimed".to_string(),
-                detail,
+                detail: viewfinder_claimed_detail(base, cfg!(target_os = "macos")),
             }
         }
         OperatorState::Error => ViewfinderCopy {
@@ -185,6 +179,34 @@ pub fn viewfinder_message(
             }),
         },
     }
+}
+
+fn viewfinder_claimed_detail(base: String, is_macos: bool) -> String {
+    if is_macos {
+        if base.contains("ptpcamerad") || base.contains("Release macOS Camera") {
+            base
+        } else {
+            format!(
+                "{base} Close Photos, Image Capture, or Canon EOS Utility, then click Release macOS Camera to reclaim USB access."
+            )
+        }
+    } else if base.contains("EOS Utility") || base.contains("Zadig") {
+        base
+    } else {
+        format!(
+            "{base} Close Canon EOS Utility, Windows Photos, or other camera apps and retry. Windows uses native WPD plug-and-play (no Zadig required unless using WinUSB fallback)."
+        )
+    }
+}
+
+fn should_show_macos_release_button(
+    is_macos: bool,
+    bridge_running: bool,
+    state: OperatorState,
+) -> bool {
+    is_macos
+        && bridge_running
+        && matches!(state, OperatorState::Claimed | OperatorState::Error)
 }
 
 /// Format raw byte counts cleanly into B, KB, or MB strings for capture feedback.
@@ -385,6 +407,11 @@ struct CaptureCompletion {
     result: Result<CompletedCapture, String>,
 }
 
+struct MacosReleaseCompletion {
+    generation: u64,
+    signaled: bool,
+}
+
 #[derive(Clone, Copy)]
 enum ButtonKind {
     PrimaryCta,
@@ -413,6 +440,10 @@ pub struct DesktopApp {
     capture_in_flight: bool,
     capture_generation: u64,
     capture_rx: Option<Receiver<CaptureCompletion>>,
+    macos_release_in_flight: bool,
+    macos_release_generation: u64,
+    macos_release_rx: Option<Receiver<MacosReleaseCompletion>>,
+    macos_release_feedback: Option<String>,
     last_capture: Option<LastCaptureInfo>,
     capture_thumb_texture: Option<egui::TextureHandle>,
     capture_error: Option<String>,
@@ -454,6 +485,10 @@ impl DesktopApp {
             capture_in_flight: false,
             capture_generation: 0,
             capture_rx: None,
+            macos_release_in_flight: false,
+            macos_release_generation: 0,
+            macos_release_rx: None,
+            macos_release_feedback: None,
             last_capture: None,
             capture_thumb_texture: None,
             capture_error: None,
@@ -620,6 +655,10 @@ impl DesktopApp {
         self.capture_in_flight = false;
         self.capture_rx = None;
         self.capture_generation = self.capture_generation.wrapping_add(1);
+        self.macos_release_in_flight = false;
+        self.macos_release_rx = None;
+        self.macos_release_feedback = None;
+        self.macos_release_generation = self.macos_release_generation.wrapping_add(1);
         let addr = SocketAddr::from(([127, 0, 0, 1], DEFAULT_BRIDGE_PORT));
         let ctx_clone = ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -648,6 +687,10 @@ impl DesktopApp {
         self.capture_in_flight = false;
         self.capture_rx = None;
         self.capture_error = None;
+        self.macos_release_generation = self.macos_release_generation.wrapping_add(1);
+        self.macos_release_in_flight = false;
+        self.macos_release_rx = None;
+        self.macos_release_feedback = None;
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown();
         }
@@ -757,6 +800,84 @@ impl DesktopApp {
         }
     }
 
+    fn trigger_macos_release(&mut self, ctx: &egui::Context) {
+        let ctx_clone = ctx.clone();
+        self.start_macos_release_with_repaint(Arc::new(move || {
+            ctx_clone.request_repaint();
+        }));
+    }
+
+    fn start_macos_release_with_repaint(&mut self, repaint: Arc<dyn Fn() + Send + Sync>) {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        if self.macos_release_in_flight {
+            return;
+        }
+        self.macos_release_generation = self.macos_release_generation.wrapping_add(1);
+        let generation = self.macos_release_generation;
+        let coordinator = runtime.coordinator();
+        let (tx, rx) = mpsc::channel();
+        self.macos_release_in_flight = true;
+        self.macos_release_rx = Some(rx);
+        self.macos_release_feedback = None;
+
+        if let Err(err) = std::thread::Builder::new()
+            .name("desktop-macos-release".to_string())
+            .spawn(move || {
+                let signaled = release_macos_camera_daemons();
+                let _ = coordinator.probe_status_blocking();
+                let _ = tx.send(MacosReleaseCompletion {
+                    generation,
+                    signaled,
+                });
+                repaint();
+            })
+        {
+            self.macos_release_in_flight = false;
+            self.macos_release_rx = None;
+            self.macos_release_feedback = Some(sanitize_no_em_dash(&format!(
+                "Could not release macOS camera daemons: {err}"
+            )));
+        }
+    }
+
+    fn poll_macos_release(&mut self) {
+        let mut finished = None;
+        let mut disconnected = false;
+        if let Some(rx) = self.macos_release_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => finished = Some(res),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if let Some(completion) = finished {
+            self.apply_macos_release_completion(completion);
+        } else if disconnected {
+            self.macos_release_rx = None;
+            self.macos_release_in_flight = false;
+        }
+    }
+
+    fn apply_macos_release_completion(&mut self, completion: MacosReleaseCompletion) {
+        if self.runtime.is_none() || completion.generation != self.macos_release_generation {
+            if self.runtime.is_none() {
+                self.macos_release_in_flight = false;
+                self.macos_release_rx = None;
+            }
+            return;
+        }
+        self.macos_release_in_flight = false;
+        self.macos_release_rx = None;
+        self.macos_release_feedback = Some(if completion.signaled {
+            "Released macOS camera daemons. Retrying USB connection...".to_string()
+        } else {
+            "No macOS camera daemon found. Close Photos or Canon EOS Utility, then retry."
+                .to_string()
+        });
+    }
+
     fn poll_background_updates(&mut self, ctx: &egui::Context) {
         if let Some(until) = self.copied_until {
             if Instant::now() >= until {
@@ -770,8 +891,12 @@ impl DesktopApp {
         }
 
         self.poll_folder_picker();
+        self.poll_macos_release();
 
         if let Some(runtime) = self.runtime.as_ref() {
+            if runtime.status().camera == CameraConnection::Connected {
+                self.macos_release_feedback = None;
+            }
             if runtime.is_preview_paused() {
                 self.live_texture = None;
                 self.live_dimensions = None;
@@ -795,6 +920,7 @@ impl DesktopApp {
 
         if self.runtime.is_some()
             || self.capture_in_flight
+            || self.macos_release_in_flight
             || self.folder_picker_in_flight
             || self.copied_until.is_some()
             || self.copied_endpoint.is_some()
@@ -1065,6 +1191,36 @@ impl DesktopApp {
                 if !msg.is_empty() {
                     render_error_box(ui, palette, &msg);
                 }
+            }
+
+            if should_show_macos_release_button(cfg!(target_os = "macos"), bridge_running, state) {
+                ui.add_space(8.0);
+                let release_label = if self.macos_release_in_flight {
+                    "Releasing macOS Camera..."
+                } else {
+                    "Release macOS Camera"
+                };
+                if styled_button(
+                    ui,
+                    palette,
+                    ButtonKind::Secondary,
+                    !self.macos_release_in_flight,
+                    release_label,
+                    Some(egui::vec2(ui.available_width(), 34.0)),
+                )
+                .clicked()
+                {
+                    self.trigger_macos_release(ctx);
+                }
+            }
+
+            if let Some(feedback) = self.macos_release_feedback.as_deref() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(feedback)
+                        .size(11.5)
+                        .color(palette.muted),
+                );
             }
         });
 
@@ -2294,8 +2450,91 @@ mod tests {
         }
 
         let claimed = viewfinder_message(OperatorState::Claimed, None, None);
-        assert!(claimed.detail.contains("WPD"));
-        assert!(claimed.detail.contains("EOS Utility"));
+        if cfg!(target_os = "macos") {
+            assert!(claimed.detail.contains("Release macOS Camera"));
+            assert!(claimed.detail.contains("EOS Utility"));
+        } else {
+            assert!(claimed.detail.contains("WPD"));
+            assert!(claimed.detail.contains("EOS Utility"));
+        }
+
+        let macos_detail = viewfinder_claimed_detail("Access denied".to_string(), true);
+        assert!(macos_detail.contains("Release macOS Camera"));
+        assert!(macos_detail.contains("Photos"));
+        assert!(!macos_detail.contains('\u{2014}'));
+
+        let non_macos_detail = viewfinder_claimed_detail("Access denied".to_string(), false);
+        assert!(non_macos_detail.contains("WPD"));
+        assert!(!non_macos_detail.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn macos_release_button_visibility_and_completion_guards() {
+        for state in [
+            OperatorState::Stopped,
+            OperatorState::Searching,
+            OperatorState::Idle,
+            OperatorState::Live,
+            OperatorState::Capturing,
+            OperatorState::Paused,
+            OperatorState::Claimed,
+            OperatorState::Error,
+        ] {
+            assert!(!should_show_macos_release_button(false, true, state));
+            assert!(!should_show_macos_release_button(true, false, state));
+            let expected_on_macos = matches!(state, OperatorState::Claimed | OperatorState::Error);
+            assert_eq!(
+                should_show_macos_release_button(true, true, state),
+                expected_on_macos
+            );
+        }
+
+        let dir = TempDir::new("macos-release-guard");
+        let jpeg = sample_jpeg();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = Arc::clone(&dropped);
+        let factory: CameraFactory = Arc::new(move || {
+            Ok(Box::new(FakeCamera {
+                model: "Canon EOS 3000D".to_string(),
+                jpeg: jpeg.clone(),
+                dropped: Arc::clone(&dropped_clone),
+            }))
+        });
+        let runtime = BridgeRuntime::start(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            factory,
+            dir.path.clone(),
+            true,
+            false,
+            Duration::from_millis(0),
+            Arc::new(|| {}),
+        )
+        .expect("bridge starts");
+
+        let mut app = DesktopApp::new_stopped(ThemeMode::Light, dir.path.clone());
+        app.runtime = Some(runtime);
+        app.macos_release_generation = 2;
+        app.macos_release_in_flight = true;
+
+        app.apply_macos_release_completion(MacosReleaseCompletion {
+            generation: 1,
+            signaled: true,
+        });
+        assert!(app.macos_release_in_flight);
+        assert!(app.macos_release_feedback.is_none());
+
+        app.apply_macos_release_completion(MacosReleaseCompletion {
+            generation: 2,
+            signaled: true,
+        });
+        assert!(!app.macos_release_in_flight);
+        let fb = app.macos_release_feedback.as_deref().unwrap();
+        assert!(fb.contains("Released macOS camera daemons"));
+        assert!(!fb.contains('\u{2014}'));
+
+        app.stop_bridge();
+        assert!(app.macos_release_feedback.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[test]

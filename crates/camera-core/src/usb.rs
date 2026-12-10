@@ -12,7 +12,8 @@
 //! (PTP); interface 0 is the fallback if no descriptor matches.
 
 use std::cell::Cell;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use rusb::UsbContext;
 
@@ -42,6 +43,157 @@ const MAX_BULK_READ_SIZE: usize = 524_288;
 /// aligned to 512 avoids USB Overflow errors on non-final packets.
 const USB_PACKET_SIZE: usize = 512;
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_PTP_DAEMONS: &[&str] = &["ptpcamerad", "PTPCamera", "mscamerad-xpc"];
+#[cfg(any(target_os = "macos", test))]
+const MACOS_ICDD_DAEMONS: &[&str] = &["icdd", "ptpcamerad", "PTPCamera", "mscamerad-xpc"];
+#[cfg(any(target_os = "macos", test))]
+const MACOS_STAGE1_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(60),
+    Duration::from_millis(140),
+    Duration::from_millis(250),
+];
+#[cfg(any(target_os = "macos", test))]
+const MACOS_STAGE2_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(80),
+    Duration::from_millis(180),
+    Duration::from_millis(300),
+];
+#[cfg(any(target_os = "macos", test))]
+const MACOS_AUTO_RELEASE_COOLDOWN: Duration = Duration::from_secs(10);
+
+static LAST_MACOS_AUTO_RELEASE: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn reset_macos_auto_release_cooldown() {
+    let mut guard = LAST_MACOS_AUTO_RELEASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn try_begin_macos_auto_release(now: Instant, cooldown: Duration) -> bool {
+    let mut guard = LAST_MACOS_AUTO_RELEASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(prev) = *guard {
+        if now.saturating_duration_since(prev) < cooldown {
+            return false;
+        }
+    }
+    *guard = Some(now);
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn terminate_macos_daemons(names: &[&str]) -> bool {
+    let mut signaled = false;
+    for &name in names {
+        let ok = std::process::Command::new("/usr/bin/killall")
+            .args(["-9", name])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        signaled |= ok;
+    }
+    signaled
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn open_with_release_policy<T>(
+    stage1_delays: &[Duration],
+    stage2_delays: &[Duration],
+    mut open_once: impl FnMut() -> Result<T, CameraError>,
+    mut try_begin_release: impl FnMut() -> bool,
+    mut clear_cooldown: impl FnMut(),
+    mut release_daemons: impl FnMut(&[&str]) -> bool,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, CameraError> {
+    let first_err = match open_once() {
+        Ok(val) => {
+            clear_cooldown();
+            return Ok(val);
+        }
+        Err(CameraError::NotFound) => {
+            clear_cooldown();
+            return Err(CameraError::NotFound);
+        }
+        Err(err @ CameraError::Claimed(_)) => err,
+        Err(err) => return Err(err),
+    };
+
+    if !try_begin_release() {
+        return Err(first_err);
+    }
+
+    let mut last_err = first_err;
+    let stages: [(&[&str], &[Duration]); 2] = [
+        (MACOS_PTP_DAEMONS, stage1_delays),
+        (MACOS_ICDD_DAEMONS, stage2_delays),
+    ];
+
+    for (daemons, delays) in stages {
+        let _ = release_daemons(daemons);
+        for &delay in delays {
+            sleep(delay);
+            match open_once() {
+                Ok(val) => {
+                    clear_cooldown();
+                    return Ok(val);
+                }
+                Err(CameraError::NotFound) => {
+                    clear_cooldown();
+                    return Err(CameraError::NotFound);
+                }
+                Err(err @ CameraError::Claimed(_)) => {
+                    last_err = err;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+#[cfg(target_os = "macos")]
+fn open_with_macos_release<T>(
+    open_once: impl FnMut() -> Result<T, CameraError>,
+) -> Result<T, CameraError> {
+    open_with_release_policy(
+        MACOS_STAGE1_RETRY_DELAYS,
+        MACOS_STAGE2_RETRY_DELAYS,
+        open_once,
+        || try_begin_macos_auto_release(Instant::now(), MACOS_AUTO_RELEASE_COOLDOWN),
+        reset_macos_auto_release_cooldown,
+        terminate_macos_daemons,
+        std::thread::sleep,
+    )
+}
+
+/// Release macOS PTP camera daemons owned by the current user and clear the
+/// automatic release cooldown so the next open retries immediately.
+///
+/// Returns `true` when at least one daemon process was signaled on macOS;
+/// always returns `false` on other platforms.
+pub fn release_macos_camera_daemons() -> bool {
+    reset_macos_auto_release_cooldown();
+    #[cfg(target_os = "macos")]
+    {
+        let first = terminate_macos_daemons(MACOS_ICDD_DAEMONS);
+        std::thread::sleep(Duration::from_millis(80));
+        let second = terminate_macos_daemons(MACOS_PTP_DAEMONS);
+        first || second
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// A claimed USB device with its PTP endpoints and a transaction counter.
 pub struct UsbTransport {
     handle: rusb::DeviceHandle<rusb::Context>,
@@ -55,6 +207,17 @@ impl UsbTransport {
     /// Open the device with the given vendor/product IDs and claim its
     /// PTP interface. Returns NotFound when no such device is present.
     pub fn open(vendor_id: u16, product_id: u16) -> Result<Self, CameraError> {
+        #[cfg(target_os = "macos")]
+        {
+            return open_with_macos_release(|| Self::open_once(vendor_id, product_id));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::open_once(vendor_id, product_id)
+        }
+    }
+
+    fn open_once(vendor_id: u16, product_id: u16) -> Result<Self, CameraError> {
         let context = rusb::Context::new()?;
         let devices = context.devices()?;
         for device in devices.iter() {
@@ -76,6 +239,9 @@ impl UsbTransport {
             if desc.vendor_id() == vendor_id {
                 pids.push(desc.product_id());
             }
+        }
+        if pids.is_empty() {
+            reset_macos_auto_release_cooldown();
         }
         Ok(pids)
     }
@@ -483,5 +649,213 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, CameraError::Protocol(_)));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn macos_release_policy_skips_daemons_when_first_open_succeeds_or_not_claimed() {
+        let mut release_calls = 0usize;
+        let mut sleeps = 0usize;
+        let mut cleared = 0usize;
+
+        let ok = open_with_release_policy(
+            MACOS_STAGE1_RETRY_DELAYS,
+            MACOS_STAGE2_RETRY_DELAYS,
+            || Ok(7usize),
+            || panic!("cooldown must not be checked on success"),
+            || cleared += 1,
+            |_| {
+                release_calls += 1;
+                true
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(ok, 7);
+        assert_eq!(cleared, 1);
+        assert_eq!(release_calls, 0);
+        assert_eq!(sleeps, 0);
+
+        let err = open_with_release_policy::<()>(
+            MACOS_STAGE1_RETRY_DELAYS,
+            MACOS_STAGE2_RETRY_DELAYS,
+            || Err(CameraError::NotFound),
+            || panic!("cooldown must not be checked on NotFound"),
+            || cleared += 1,
+            |_| {
+                release_calls += 1;
+                true
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CameraError::NotFound));
+        assert_eq!(cleared, 2);
+        assert_eq!(release_calls, 0);
+
+        let usb_err = open_with_release_policy::<()>(
+            MACOS_STAGE1_RETRY_DELAYS,
+            MACOS_STAGE2_RETRY_DELAYS,
+            || Err(CameraError::Usb("Input/Output Error".to_string())),
+            || panic!("cooldown must not be checked on non-Claimed USB error"),
+            || cleared += 1,
+            |_| {
+                release_calls += 1;
+                true
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap_err();
+        assert!(matches!(usb_err, CameraError::Usb(_)));
+        assert_eq!(cleared, 2);
+        assert_eq!(release_calls, 0);
+    }
+
+    #[test]
+    fn macos_release_policy_recovers_in_stage1_without_killing_icdd() {
+        let mut attempts = 0usize;
+        let mut stages_seen: Vec<Vec<String>> = Vec::new();
+        let mut sleeps: Vec<Duration> = Vec::new();
+        let mut cleared = 0usize;
+
+        let val = open_with_release_policy(
+            MACOS_STAGE1_RETRY_DELAYS,
+            MACOS_STAGE2_RETRY_DELAYS,
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(CameraError::Claimed("Access denied".to_string()))
+                } else {
+                    Ok("claimed-ok")
+                }
+            },
+            || true,
+            || cleared += 1,
+            |daemons| {
+                stages_seen.push(daemons.iter().map(|s| (*s).to_string()).collect());
+                true
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+
+        assert_eq!(val, "claimed-ok");
+        assert_eq!(attempts, 3);
+        let expected_stage1: Vec<String> = MACOS_PTP_DAEMONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(stages_seen, vec![expected_stage1]);
+        assert_eq!(
+            sleeps,
+            vec![MACOS_STAGE1_RETRY_DELAYS[0], MACOS_STAGE1_RETRY_DELAYS[1]]
+        );
+        assert_eq!(cleared, 1);
+    }
+
+    #[test]
+    fn macos_release_policy_escalates_to_icdd_when_stage1_remains_claimed() {
+        let mut attempts = 0usize;
+        let mut stages_seen: Vec<Vec<String>> = Vec::new();
+        let mut cleared = 0usize;
+
+        let val = open_with_release_policy(
+            MACOS_STAGE1_RETRY_DELAYS,
+            MACOS_STAGE2_RETRY_DELAYS,
+            || {
+                attempts += 1;
+                // Initial attempt + 3 stage1 retries stay Claimed; first stage2 retry succeeds.
+                if attempts <= 4 {
+                    Err(CameraError::Claimed("Resource busy".to_string()))
+                } else {
+                    Ok("recovered-after-icdd")
+                }
+            },
+            || true,
+            || cleared += 1,
+            |daemons| {
+                stages_seen.push(daemons.iter().map(|s| (*s).to_string()).collect());
+                true
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(val, "recovered-after-icdd");
+        assert_eq!(attempts, 5);
+        let expected_stage1: Vec<String> = MACOS_PTP_DAEMONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let expected_stage2: Vec<String> = MACOS_ICDD_DAEMONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(stages_seen, vec![expected_stage1, expected_stage2]);
+        assert_eq!(cleared, 1);
+    }
+
+    #[test]
+    fn macos_release_policy_respects_cooldown_and_aborts_if_camera_unplugged() {
+        let mut release_calls = 0usize;
+        let err = open_with_release_policy::<()>(
+            MACOS_STAGE1_RETRY_DELAYS,
+            MACOS_STAGE2_RETRY_DELAYS,
+            || Err(CameraError::Claimed("Resource busy".to_string())),
+            || false,
+            || panic!("cooldown must not be cleared on suppressed Claimed"),
+            |_| {
+                release_calls += 1;
+                true
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, CameraError::Claimed(_)));
+        assert_eq!(release_calls, 0);
+
+        let mut attempts = 0usize;
+        let mut cleared = 0usize;
+        let unplugged = open_with_release_policy::<()>(
+            MACOS_STAGE1_RETRY_DELAYS,
+            MACOS_STAGE2_RETRY_DELAYS,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(CameraError::Claimed("Resource busy".to_string()))
+                } else {
+                    Err(CameraError::NotFound)
+                }
+            },
+            || true,
+            || cleared += 1,
+            |_| {
+                release_calls += 1;
+                true
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(unplugged, CameraError::NotFound));
+        assert_eq!(attempts, 2);
+        assert_eq!(release_calls, 1);
+        assert_eq!(cleared, 1);
+    }
+
+    #[test]
+    fn macos_auto_release_cooldown_blocks_within_window_and_allows_after_expiry_or_reset() {
+        reset_macos_auto_release_cooldown();
+        let t0 = Instant::now();
+        assert!(try_begin_macos_auto_release(t0, MACOS_AUTO_RELEASE_COOLDOWN));
+        assert!(!try_begin_macos_auto_release(
+            t0 + Duration::from_secs(3),
+            MACOS_AUTO_RELEASE_COOLDOWN
+        ));
+        assert!(try_begin_macos_auto_release(
+            t0 + MACOS_AUTO_RELEASE_COOLDOWN,
+            MACOS_AUTO_RELEASE_COOLDOWN
+        ));
+        reset_macos_auto_release_cooldown();
+        assert!(try_begin_macos_auto_release(t0, MACOS_AUTO_RELEASE_COOLDOWN));
+        reset_macos_auto_release_cooldown();
     }
 }

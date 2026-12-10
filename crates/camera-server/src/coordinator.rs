@@ -397,6 +397,25 @@ impl CameraCoordinator {
         rx.await.unwrap_or_else(|_| self.status_snapshot())
     }
 
+    /// Blocking probe for non-Tokio callers (wakes live reconnect or probes idle immediately).
+    pub fn probe_status_blocking(&self) -> CoordinatorStatus {
+        if self.capturing.load(Ordering::SeqCst)
+            || self.shutdown_requested.load(Ordering::SeqCst)
+        {
+            return self.status_snapshot();
+        }
+        if self.live_subscribers.load(Ordering::SeqCst) > 0 {
+            request_wake(&self.cmd_tx, &self.wake_pending);
+            return self.status_snapshot();
+        }
+        let (tx, rx) = oneshot::channel();
+        let sender = clone_sender(&self.cmd_tx);
+        if sender.send(Cmd::Probe { reply: tx }).is_err() {
+            return self.status_snapshot();
+        }
+        rx.blocking_recv().unwrap_or_else(|_| self.status_snapshot())
+    }
+
     /// Subscribe to the shared Live View stream.
     pub fn subscribe_live(&self) -> LiveSubscription {
         if self.live_subscribers.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -2330,6 +2349,36 @@ mod tests {
             );
         }
 
+        coord.shutdown();
+    }
+
+    #[test]
+    fn probe_status_blocking_recovers_from_claimed_immediately_without_hotplug_wait() {
+        let dir = TempDir::new("probe-blocking-claimed");
+        let claimed = Arc::new(AtomicBool::new(true));
+        let claimed_for_factory = Arc::clone(&claimed);
+        let factory: CameraFactory = Arc::new(move || {
+            if claimed_for_factory.load(Ordering::SeqCst) {
+                Err(CameraError::Claimed("ptpcamerad".to_string()))
+            } else {
+                Ok(Box::new(FakeBackend::new(FakeBackendConfig::default())))
+            }
+        });
+
+        let coord = CameraCoordinator::start(factory, dir.path.clone(), Duration::from_millis(0));
+        let initial = coord.probe_status_blocking();
+        assert_eq!(initial.camera, CameraConnection::Claimed);
+
+        claimed.store(false, Ordering::SeqCst);
+        let start = Instant::now();
+        let recovered = coord.probe_status_blocking();
+        let elapsed = start.elapsed();
+
+        assert_eq!(recovered.camera, CameraConnection::Connected);
+        assert!(
+            elapsed < HOT_PLUG_PROBE_INTERVAL,
+            "blocking probe waited too long: {elapsed:?}"
+        );
         coord.shutdown();
     }
 }

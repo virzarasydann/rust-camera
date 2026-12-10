@@ -69,12 +69,23 @@ impl fmt::Display for CameraError {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            CameraError::Claimed(detail) => write!(
-                f,
-                "camera is claimed by another driver: {detail}. \
-                 On Windows, install the WinUSB driver for the camera \
-                 with Zadig and retry"
-            ),
+            CameraError::Claimed(detail) => {
+                if cfg!(target_os = "macos") {
+                    write!(
+                        f,
+                        "camera is claimed by another process: {detail}. \
+                         On macOS, close Photos, Image Capture, or Canon EOS Utility \
+                         and click Release macOS Camera (or run `killall -9 ptpcamerad mscamerad-xpc icdd`)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "camera is claimed by another driver: {detail}. \
+                         On Windows, install the WinUSB driver for the camera \
+                         with Zadig and retry"
+                    )
+                }
+            }
             CameraError::Usb(detail) => write!(f, "USB error: {detail}"),
             CameraError::Ptp(code) => {
                 write!(f, "camera returned PTP response code 0x{code:04X}")

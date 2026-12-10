@@ -17,7 +17,7 @@ pub mod wpd;
 pub use camera::{Camera, CameraBackend, CaptureResult, CapturedImage};
 pub use error::CameraError;
 pub use ptp::DeviceInfo;
-pub use usb::CANON_VENDOR_ID;
+pub use usb::{release_macos_camera_daemons, CANON_VENDOR_ID};
 
 pub fn version() -> &'static str {
     "0.1.0"
